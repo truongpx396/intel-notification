@@ -169,3 +169,6 @@ func FirstPrincipal(funcs ...PrincipalFunc) PrincipalFunc {
 		return "", ErrNoCredentials
 	}
 }
+
+// WithPublicServices is a stub.
+func WithPublicServices(...string) Option { return func(*options) {} }
