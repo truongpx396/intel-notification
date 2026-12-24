@@ -59,38 +59,38 @@ needs a design decision, not a refactor:
 
 | ID | Sev | Area | Finding | Needs a decision? | Status |
 |----|-----|------|---------|-------------------|--------|
-| [R-01](#r-01) | High | Security | HTML injection: producer data is rendered into HTML email bodies with `text/template`, unescaped | Yes (capability in contract) | ☐ |
-| [R-02](#r-02) | High | Operability | Service mode wires no `Metrics`: every alarm in operations.md is dead | No | ☐ |
-| [R-03](#r-03) | High | Reliability | Shutdown: open SSE streams consume the whole grace period, so gRPC is hard-stopped; in-flight sends are cancelled mid-request | No | ☐ |
-| [R-04](#r-04) | High | Reliability | Nothing bounds a send to less than `ClaimLease`; failover chains of SMTP (2 min each) outlive the 5 min lease → duplicates | No | ☐ |
-| [R-05](#r-05) | High | Reliability | `NOTIFY_PROVIDER_REFRESH=0` (or negative) panics the process | No | ☐ |
-| [R-06](#r-06) | High | Privacy | Erasure misses recipient identifiers in `notification_broadcasts.recipients` and in bus poison dead letters | Maybe (D35) | ☐ |
-| [R-07](#r-07) | Medium | Reliability | gRPC server: no panic recovery, keepalive policy, health service or stream limits | No | ☐ |
-| [R-08](#r-08) | Medium | Operability | HTTP surface: no access log, request id, structured panic logging; `DeadlineExceeded` → 500 | No | ☐ |
-| [R-09](#r-09) | Medium | Scalability/DoS | One Redis connection per SSE stream and no cap per identity or per process | No | ☐ |
-| [R-10](#r-10) | Medium | Availability | `/readyz` fails when Redis is down, although Redis is a fast path that never holds correctness | Yes | ☐ |
-| [R-11](#r-11) | Medium | Availability | JWKS refresh runs inline, under the realm's mutex, on the caller's context | No | ☐ |
-| [R-12](#r-12) | Medium | Performance | Provider manager rebuilds every channel (and every HTTP transport) on each refresh tick | No | ☐ |
-| [R-13](#r-13) | Medium | Throughput | Dispatcher batch is a barrier: one slow send holds every other shard; goroutines unbounded per batch | No | ☐ |
-| [R-14](#r-14) | Medium | Correctness | Quota is taken before render and send, so retries and render failures spend budget | Yes (D5/D24 wording) | ☐ |
-| [R-15](#r-15) | Medium | Throughput | Broadcast expansion is ~8 round trips per recipient; pages are FIFO across tenants | No (fairness: yes) | ☐ |
-| [R-16](#r-16) | Medium | Throughput/Correctness | NATS ingest handles one message at a time per realm; DLQ subject lives inside the ingest stream; realm `dlq` collides | No | ☐ |
-| [R-17](#r-17) | Medium | Operations | No migration runner or schema version table; required before the first `v*` tag (T057) | Yes | ☐ |
-| [R-18](#r-18) | Medium | Security | The service connects as the table **owner**, which can `ALTER TABLE … NO FORCE ROW LEVEL SECURITY` | Yes (D17) | ☐ |
-| [R-19](#r-19) | Medium | Performance | Topic and template lookups are uncached on hot paths; templates are re-parsed on every render | No | ☐ |
-| [R-20](#r-20) | Medium | Correctness | `PUT /admin/tenants/…/preferences` applies rows one by one: a failure at row *i* leaves rows 0..i-1 applied | No | ☐ |
-| [R-21](#r-21) | Low | Latency | The LISTEN wake source never reconnects after its connection drops | No | ☐ |
-| [R-22](#r-22) | Medium | Config | Negative or tiny retention windows are accepted and make the retention job drop every past partition | No | ☐ |
-| [R-23](#r-23) | Medium | Security/Quality | CI has no `govulncheck`, no `gosec`, no fuzz tests for the hand-written parsers | No | ☐ |
-| [R-24](#r-24) | Low | Feature gap | The `smtp` provider factory ignores the row's credential: no SMTP AUTH in service mode | No | ☐ |
-| [R-25](#r-25) | Low | Performance | Webhook transport keeps 4 idle conns per host while a batch sends up to 100 concurrently | No | ☐ |
-| [R-26](#r-26) | Low | Correctness | `RecordPoison` is check-then-insert, not atomic | No | ☐ |
-| [R-27](#r-27) | Low | Performance | Loading digest members cannot prune `notifications` partitions | No | ☐ |
-| [R-28](#r-28) | Low | Correctness | `NotifyTx` inside a caller's REPEATABLE READ transaction cannot read a concurrent replay | Doc only | ☐ |
-| [R-29](#r-29) | Low | Idiom | Small duplications and idiom nits | No | ☐ |
-| [R-30](#r-30) | Low | API | An idempotency key reused with a different payload is silently a replay | Yes | ☐ |
-| [R-31](#r-31) | Low | Design | Claims are ordered by due time only; a critical notification waits behind an info backlog | Yes | ☐ |
-| [R-32](#r-32) | Low | Operability | Log level is not configurable; the binary carries no version | No | ☐ |
+| [R-01](#r-01) | High | Security | HTML injection: producer data is rendered into HTML email bodies with `text/template`, unescaped | Yes (capability in contract) | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-02](#r-02) | High | Operability | Service mode wires no `Metrics`: every alarm in operations.md is dead | No | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-03](#r-03) | High | Reliability | Shutdown: open SSE streams consume the whole grace period, so gRPC is hard-stopped; in-flight sends are cancelled mid-request | No | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-04](#r-04) | High | Reliability | Nothing bounds a send to less than `ClaimLease`; failover chains of SMTP (2 min each) outlive the 5 min lease → duplicates | No | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-05](#r-05) | High | Reliability | `NOTIFY_PROVIDER_REFRESH=0` (or negative) panics the process | No | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-06](#r-06) | High | Privacy | Erasure misses recipient identifiers in `notification_broadcasts.recipients` and in bus poison dead letters | Maybe (D35) | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-07](#r-07) | Medium | Reliability | gRPC server: no panic recovery, keepalive policy, health service or stream limits | No | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-08](#r-08) | Medium | Operability | HTTP surface: no access log, request id, structured panic logging; `DeadlineExceeded` → 500 | No | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-09](#r-09) | Medium | Scalability/DoS | One Redis connection per SSE stream and no cap per identity or per process | No | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-10](#r-10) | Medium | Availability | `/readyz` fails when Redis is down, although Redis is a fast path that never holds correctness | Yes | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-11](#r-11) | Medium | Availability | JWKS refresh runs inline, under the realm's mutex, on the caller's context | No | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-12](#r-12) | Medium | Performance | Provider manager rebuilds every channel (and every HTTP transport) on each refresh tick | No | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-13](#r-13) | Medium | Throughput | Dispatcher batch is a barrier: one slow send holds every other shard; goroutines unbounded per batch | No | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-14](#r-14) | Medium | Correctness | Quota is taken before render and send, so retries and render failures spend budget | Yes (D5/D24 wording) | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-15](#r-15) | Medium | Throughput | Broadcast expansion is ~8 round trips per recipient; pages are FIFO across tenants | No (fairness: yes) | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-16](#r-16) | Medium | Throughput/Correctness | NATS ingest handles one message at a time per realm; DLQ subject lives inside the ingest stream; realm `dlq` collides | No | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-17](#r-17) | Medium | Operations | No migration runner or schema version table; required before the first `v*` tag (T057) | Yes | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-18](#r-18) | Medium | Security | The service connects as the table **owner**, which can `ALTER TABLE … NO FORCE ROW LEVEL SECURITY` | Yes (D17) | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-19](#r-19) | Medium | Performance | Topic and template lookups are uncached on hot paths; templates are re-parsed on every render | No | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-20](#r-20) | Medium | Correctness | `PUT /admin/tenants/…/preferences` applies rows one by one: a failure at row *i* leaves rows 0..i-1 applied | No | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-21](#r-21) | Low | Latency | The LISTEN wake source never reconnects after its connection drops | No | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-22](#r-22) | Medium | Config | Negative or tiny retention windows are accepted and make the retention job drop every past partition | No | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-23](#r-23) | Medium | Security/Quality | CI has no `govulncheck`, no `gosec`, no fuzz tests for the hand-written parsers | No | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-24](#r-24) | Low | Feature gap | The `smtp` provider factory ignores the row's credential: no SMTP AUTH in service mode | No | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-25](#r-25) | Low | Performance | Webhook transport keeps 4 idle conns per host while a batch sends up to 100 concurrently | No | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-26](#r-26) | Low | Correctness | `RecordPoison` is check-then-insert, not atomic | No | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-27](#r-27) | Low | Performance | Loading digest members cannot prune `notifications` partitions | No | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-28](#r-28) | Low | Correctness | `NotifyTx` inside a caller's REPEATABLE READ transaction cannot read a concurrent replay | Doc only | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-29](#r-29) | Low | Idiom | Small duplications and idiom nits | No | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-30](#r-30) | Low | API | An idempotency key reused with a different payload is silently a replay | Yes | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-31](#r-31) | Low | Design | Claims are ordered by due time only; a critical notification waits behind an info backlog | Yes | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
+| [R-32](#r-32) | Low | Operability | Log level is not configurable; the binary carries no version | No | ☑ [#40](https://github.com/truongpx396/intel-notification/pull/40) |
 
 Suggested order: R-05 (minutes), R-02, R-03, R-04, R-01, R-06, R-07, R-17 (before `v0.1.0`), then the rest.
 
