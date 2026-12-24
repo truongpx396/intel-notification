@@ -556,7 +556,9 @@ type Jobs interface {
 // Dispatcher drains the queue. Runs in the worker role.
 type Dispatcher interface {
 	// Run claims across every shard until ctx ends, adaptively: again at once after a
-	// full batch, backing off to Config.PollInterval when empty (D22).
+	// full batch, backing off to Config.PollInterval when empty (D22). When ctx ends it claims no more,
+	// and returns once the deliveries it has claimed are recorded: their sends are not cancelled by ctx,
+	// because cutting one off cannot take back what the provider may already have received.
 	Run(ctx context.Context) error
 	// Drain processes one batch from one shard — the unit Run repeats, exposed for tests.
 	Drain(ctx context.Context, shard Shard, max int) (processed int, err error)

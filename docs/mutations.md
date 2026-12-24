@@ -1801,6 +1801,8 @@ by restoring the stub (`retire-stub`), because the tests were written while Dock
 | 2026-12-24 | R-04 | A claim's work is bounded short of its lease | `dispatcher.go`: the deadline pushed a day out | Killed by `TestASendThatOutlivesItsBudgetIsRetriedUnderTheHeldLease` | `dispatcher_budget_test.go:81: the send ran [10m0s], want it cancelled after 48s` |
 | 2026-12-24 | R-04 | At most thirty seconds is kept back from a long lease | `dispatcher.go`: the margin is a fifth, uncapped | Killed by the same test's long-lease case | `dispatcher_budget_test.go:81: the send ran [4m0s], want it cancelled after 4m30s` |
 | 2026-12-24 | R-04 | A provider that hangs does not spend the chain's whole time | `failover.go`: every member gets the chain's own context | Killed by `TestEachProviderGetsAShareOfTheTimeLeft` | `budget_test.go:45: Deliver = {Outcome:0 …}, context deadline exceeded, want the second provider's delivery` |
+| 2026-12-24 | R-03 | A shutdown does not abort a send in flight | `dispatcher.go`: the claim's work runs on the worker's own context | Killed by `TestShutdownLetsASendInFlightFinish` | `dispatcher_budget_test.go:137: Run returned while a send was still in flight` |
+| 2026-12-24 | R-03 | A live stream does not hold up a stop | `service.go`: the streams are not told to end when the HTTP server stops | Killed by `TestShutdownEndsStreamsAndLetsACallInFlightFinish` | `service_integration_test.go:968: the service took 15.002531916s to stop with a stream open` |
 
 **Stage 11 (T048–T052), how the rows above were made.** Each row was run: the change was made to the committed file, the
 named suite run, the failure read, and the file restored. A row marked **SURVIVED** is a gap that was found and closed (and has a

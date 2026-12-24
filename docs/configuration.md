@@ -86,6 +86,7 @@ NOTIFY_DEFAULT_LOCALE=en
 | `NOTIFY_PUBLIC_URL` | The address the REST surface has from outside, where an unsubscribe link in an email points. Required with `NOTIFY_UNSUBSCRIBE_KEYS` |
 | `NOTIFY_ROLE` | `all` (default), `api` (the surfaces only) or `worker` (the dispatcher and the jobs only). Any number of each is safe |
 | `NOTIFY_PROVIDER_REFRESH` | How often `channel_providers` is read again (`1m`). A failed read keeps the configuration in force |
+| `NOTIFY_SHUTDOWN_GRACE` | How long a stop waits for work in flight (default: `NOTIFY_CLAIM_LEASE`, which every send finishes within). On SIGTERM no more deliveries are claimed, live streams end at once (clients reconnect), requests get 15s to finish, and sends in flight are completed and recorded. The orchestrator's termination grace (`terminationGracePeriodSeconds`, `stop_grace_period`) must exceed it, or lower it and accept that a send cut off by the kill is redelivered. A second signal ends the process at once |
 | `NOTIFY_ALLOW_PRIVILEGED_DB_ROLE` | `true` lets the service run as a superuser or `BYPASSRLS` role. **Isolation is not held with it**: it is for a throwaway development database. Without it `notifyd` refuses to start as one |
 | `NOTIFY_DIRECTORY_INSECURE` | `true` dials the hosts' `Directory` services without TLS (development) |
 | `NOTIFY_INGEST_REPLICAS` | Replicas of the ingest stream (`1`). Use 3 in production: JetStream with an R3 stream is what makes an acknowledged publish survive a node |
