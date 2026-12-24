@@ -26,11 +26,12 @@ type Config struct {
 	StoreDSN string // PostgreSQL
 	RedisURL string // pre-check, live stream, quota counters
 
-	Shards       int           // 16. Changeable online (D11)
-	ClaimLease   time.Duration // 5m. A send is bounded to the lease less a fifth, at most 30s less (D59)
-	ClaimBatch   int           // 100
-	PollInterval time.Duration // 500ms: the idle ceiling on claim latency (D22)
-	ListenNotify bool          // false. Transactional NOTIFY wakeups; see D22 before enabling
+	Shards              int           // 16. Changeable online (D11)
+	ClaimLease          time.Duration // 5m. A send is bounded to the lease less a fifth, at most 30s less (D59)
+	ClaimBatch          int           // 100
+	DispatchConcurrency int           // a stub
+	PollInterval        time.Duration // 500ms: the idle ceiling on claim latency (D22)
+	ListenNotify        bool          // false. Transactional NOTIFY wakeups; see D22 before enabling
 
 	MaxAttempts    int           // 5
 	BackoffBase    time.Duration // 10s

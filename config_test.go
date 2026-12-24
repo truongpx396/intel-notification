@@ -18,11 +18,12 @@ func validConfig() Config {
 		StoreDSN: "postgres://owner@db/notify",
 		RedisURL: "redis://cache:6379",
 
-		Shards:       8,
-		ClaimLease:   2 * time.Minute,
-		ClaimBatch:   50,
-		PollInterval: time.Second,
-		ListenNotify: true,
+		Shards:              8,
+		ClaimLease:          2 * time.Minute,
+		ClaimBatch:          50,
+		DispatchConcurrency: 7,
+		PollInterval:        time.Second,
+		ListenNotify:        true,
 
 		MaxAttempts:    3,
 		BackoffBase:    5 * time.Second,
@@ -110,6 +111,8 @@ func TestConfigValidate(t *testing.T) {
 		{"Shards of exactly 1", func() Config { c := validConfig(); c.Shards = 1; return c }, nil, "one shard is a valid, if unparallel, setting"},
 		{"ClaimBatch below 1", func() Config { c := validConfig(); c.ClaimBatch = -1; return c }, []string{"ClaimBatch"}, ""},
 		{"ClaimBatch of exactly 1", func() Config { c := validConfig(); c.ClaimBatch = 1; return c }, nil, ""},
+		{"DispatchConcurrency below 1", func() Config { c := validConfig(); c.DispatchConcurrency = -1; return c }, []string{"DispatchConcurrency"}, ""},
+		{"DispatchConcurrency of exactly 1", func() Config { c := validConfig(); c.DispatchConcurrency = 1; return c }, nil, "one delivery at a time is valid"},
 		{"MaxAttempts below 1", func() Config { c := validConfig(); c.MaxAttempts = -1; return c }, []string{"MaxAttempts"}, ""},
 		{"MaxAttempts of exactly 1", func() Config { c := validConfig(); c.MaxAttempts = 1; return c }, nil, "no retries, but a delivery is still attempted"},
 		{"DigestMax below 1", func() Config { c := validConfig(); c.DigestMax = -1; return c }, []string{"DigestMax"}, ""},
@@ -259,6 +262,7 @@ func TestConfigWithDefaults(t *testing.T) {
 		Shards:               16,
 		ClaimLease:           5 * time.Minute,
 		ClaimBatch:           100,
+		DispatchConcurrency:  100,
 		PollInterval:         500 * time.Millisecond,
 		ListenNotify:         false,
 		MaxAttempts:          5,
@@ -329,4 +333,13 @@ func TestConfigDefaultsAreAppliedToACopy(t *testing.T) {
 
 func realmOf(n int) domain.Realm {
 	return domain.Realm(strings.Repeat("a", n))
+}
+
+// R-13. The dispatcher's workers default to a batch, so a default deployment sends no more at once than
+// it did.
+func TestTheDispatchConcurrencyDefaultsToTheClaimBatch(t *testing.T) {
+	t.Parallel()
+	if c := (Config{ClaimBatch: 40}).WithDefaults(); c.DispatchConcurrency != 40 {
+		t.Errorf("DispatchConcurrency = %d, want the ClaimBatch of 40", c.DispatchConcurrency)
+	}
 }

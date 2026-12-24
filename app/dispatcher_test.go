@@ -31,23 +31,26 @@ type loopQueue struct {
 	ports.Queue
 	shards int
 
-	mu       sync.Mutex
-	calls    []loopCall
-	script   func(pass int, shard domain.Shard) ([]domain.Claim, error)
-	onClaim  func()
-	finished []domain.Finish
-	retried  []string // each retry's last error
+	mu      sync.Mutex
+	calls   []loopCall
+	script  func(pass int, shard domain.Shard) ([]domain.Claim, error)
+	onClaim func()
+	// finishHook is called before a Finish is recorded, outside the lock: it may block, to hold a delivery in flight.
+	finishHook func(domain.Claim)
+	finished   []domain.Finish
+	retried    []string // each retry's last error
 }
 
 type loopCall struct {
 	at    time.Time
 	shard domain.Shard
+	max   int
 }
 
-func (q *loopQueue) Claim(_ context.Context, shard domain.Shard, _ int, _ time.Duration) ([]domain.Claim, error) {
+func (q *loopQueue) Claim(_ context.Context, shard domain.Shard, max int, _ time.Duration) ([]domain.Claim, error) {
 	q.mu.Lock()
 	idx := len(q.calls)
-	q.calls = append(q.calls, loopCall{at: time.Now(), shard: shard})
+	q.calls = append(q.calls, loopCall{at: time.Now(), shard: shard, max: max})
 	script, onClaim := q.script, q.onClaim
 	q.mu.Unlock()
 	if onClaim != nil {
@@ -59,7 +62,13 @@ func (q *loopQueue) Claim(_ context.Context, shard domain.Shard, _ int, _ time.D
 	return script(idx/q.shards, shard)
 }
 
-func (q *loopQueue) Finish(_ context.Context, _ domain.Claim, f domain.Finish) (bool, error) {
+func (q *loopQueue) Finish(_ context.Context, c domain.Claim, f domain.Finish) (bool, error) {
+	q.mu.Lock()
+	hook := q.finishHook
+	q.mu.Unlock()
+	if hook != nil {
+		hook(c)
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.finished = append(q.finished, f)
@@ -709,4 +718,99 @@ func TestTheDispatcherCountsItsDeliveriesAndTimesItsClaims(t *testing.T) {
 	if len(observed) != 1 || observed[0].Duration != 7*time.Millisecond {
 		t.Errorf("claim durations = %+v, want one of 7ms", observed)
 	}
+}
+
+// claimedIDs are the claims the queue was told the end of, by notification.
+func (q *loopQueue) finishedCount() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.finished)
+}
+
+// R-13. A delivery that takes long holds its own place among the workers and nothing else: the other shards
+// are claimed and their deliveries handled meanwhile.
+func TestRunDoesNotWaitForASlowDeliveryBeforeClaimingOn(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newLoopFx(t)
+		release := make(chan struct{})
+		f.q.finishHook = func(c domain.Claim) {
+			if c.Entry.ID == "slow" {
+				<-release
+			}
+		}
+		f.q.script = func(pass int, shard domain.Shard) ([]domain.Claim, error) {
+			switch {
+			case pass == 0 && shard == 0:
+				return []domain.Claim{expiredClaim("slow", f.clock)}, nil
+			case pass == 0 && shard == 1:
+				return []domain.Claim{expiredClaim("quick", f.clock)}, nil
+			case pass == 1 && shard == 2:
+				return []domain.Claim{expiredClaim("later", f.clock)}, nil
+			}
+			return nil, nil
+		}
+		stop := run(t, f.build())
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if n := f.q.finishedCount(); n != 2 {
+			t.Errorf("%d deliveries ended while one was slow, want the other 2", n)
+		}
+
+		// Stopping waits for the delivery in flight: it is finished and recorded.
+		stopped := make(chan error, 1)
+		go func() { stopped <- stop() }()
+		synctest.Wait()
+		select {
+		case <-stopped:
+			t.Error("Run returned with a delivery in flight")
+		default:
+		}
+		close(release)
+		if err := <-stopped; err != nil {
+			t.Errorf("Run = %v, want nil", err)
+		}
+		if n := f.q.finishedCount(); n != 3 {
+			t.Errorf("%d deliveries ended once stopped, want 3", n)
+		}
+	})
+}
+
+// The workers are bounded: with all of them busy nothing more is claimed, and a claim asks for no more
+// than there are workers free.
+func TestRunClaimsNoMoreThanItsWorkersCanTake(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newLoopFx(t)
+		f.cfg.ClaimBatch, f.cfg.DispatchConcurrency = 10, 3
+		release := make(chan struct{}, 10)
+		f.q.finishHook = func(domain.Claim) { <-release }
+		f.q.script = func(pass int, shard domain.Shard) ([]domain.Claim, error) {
+			if pass == 0 && shard == 0 {
+				return []domain.Claim{expiredClaim("a", f.clock), expiredClaim("b", f.clock), expiredClaim("c", f.clock)}, nil
+			}
+			return nil, nil
+		}
+		stop := run(t, f.build())
+		time.Sleep(time.Second)
+		synctest.Wait()
+		f.q.mu.Lock()
+		calls := slices.Clone(f.q.calls)
+		f.q.mu.Unlock()
+		if len(calls) != 1 || calls[0].max != 3 {
+			t.Errorf("claims with every worker busy = %+v, want the one, for 3", calls)
+		}
+		release <- struct{}{}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		f.q.mu.Lock()
+		calls = slices.Clone(f.q.calls)
+		f.q.mu.Unlock()
+		if len(calls) < 2 || calls[1].max != 1 || calls[1].shard != 1 {
+			t.Errorf("claims once a worker was free = %+v, want the next shard asked for 1", calls)
+		}
+		release <- struct{}{}
+		release <- struct{}{}
+		_ = stop()
+	})
 }
