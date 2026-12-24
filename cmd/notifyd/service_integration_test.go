@@ -636,6 +636,26 @@ func TestTheServiceIngestsFromJetStreamInTheRealmOfTheSubject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The dead-letter copy is in a stream of its own, and the ingest stream holds only what was published.
+	for name, want := range map[string]uint64{"NOTIFY_INGEST": 3, "NOTIFY_DLQ": 1} {
+		err = eventually(10*time.Second, func() error {
+			s, err := js.Stream(ctx, name)
+			if err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+			info, err := s.Info(ctx)
+			if err != nil {
+				return err
+			}
+			if info.State.Msgs != want {
+				return fmt.Errorf("%s holds %d messages, want %d", name, info.State.Msgs, want)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Error(err)
+		}
+	}
 }
 
 // T044a, NR-032, D14. The Resend webhook through the service, over real sockets: the route exists only when

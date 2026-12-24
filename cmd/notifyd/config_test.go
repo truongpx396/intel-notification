@@ -290,3 +290,36 @@ func TestTheStreamLimitsAreConfigurable(t *testing.T) {
 		})
 	}
 }
+
+// R-16: how many messages of the ingest a process handles at once.
+func TestTheIngestConcurrencyIsConfigurable(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		set     string
+		want    int
+		refused bool
+	}{
+		"unset is the default":   {"", 8, false},
+		"set":                    {"32", 32, false},
+		"none at all is refused": {"0", 0, true},
+		"a word is refused":      {"many", 0, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			kv := good()
+			if tc.set != "" {
+				kv["NOTIFY_INGEST_CONCURRENCY"] = tc.set
+			}
+			c, err := LoadConfig(env(kv))
+			if tc.refused {
+				if err == nil || !strings.Contains(err.Error(), "NOTIFY_INGEST_CONCURRENCY:") {
+					t.Fatalf("err = %v, want NOTIFY_INGEST_CONCURRENCY refused", err)
+				}
+				return
+			}
+			if err != nil || c.NATSConcurrency != tc.want {
+				t.Fatalf("concurrency = %d, %v, want %d", c.NATSConcurrency, err, tc.want)
+			}
+		})
+	}
+}

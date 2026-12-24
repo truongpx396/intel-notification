@@ -54,6 +54,7 @@ type Ingest struct {
 	pub        Publisher
 	maxDeliver int
 	retryDelay time.Duration
+	workers    int
 	onError    func(error)
 }
 
@@ -66,6 +67,9 @@ func WithMaxDeliver(n int) Option { return func(i *Ingest) { i.maxDeliver = n } 
 
 // WithRetryDelay sets how long a failure waits before the bus redelivers the message. The default is 5s.
 func WithRetryDelay(d time.Duration) Option { return func(i *Ingest) { i.retryDelay = d } }
+
+// WithWorkers sets how many messages are handled at once.
+func WithWorkers(n int) Option { return func(i *Ingest) { i.workers = n } }
 
 // WithErrorHandler is given every fault of the ingest's own, for an operator's log.
 func WithErrorHandler(h func(error)) Option { return func(i *Ingest) { i.onError = h } }

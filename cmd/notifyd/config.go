@@ -55,6 +55,8 @@ type Config struct {
 	// NATSReplicas is the replication of the ingest stream. JetStream with a replicated stream (R3) is what
 	// makes an acknowledged publish survive a node (bus-subjects.md); one replica is for development.
 	NATSReplicas int
+	// NATSConcurrency is how many messages of the ingest are handled at once, for each realm.
+	NATSConcurrency int
 
 	// Role is which loops this process runs: "all", "api" (the surfaces only) or "worker" (the dispatcher
 	// and the jobs only). Any number of each is safe: claims are leased and fenced.
