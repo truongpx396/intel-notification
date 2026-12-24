@@ -2000,6 +2000,32 @@ by restoring the stub (`retire-stub`), because the tests were written while Dock
 | 2026-12-24 | R-32 | the build is scraped | `cmd/notifyd/service.go`: the gauge is set to 0 | Killed by `TestTheServiceSaysWhichBuildItIsInMetrics` | `service_integration_test.go:1432: /metrics = 200 with no "notify_build_info{…} 1"` |
 | 2026-12-24 | R-32 | a level that is not one is refused | `cmd/notifyd/config.go`: it is not reported | Killed by `TestTheLogLevelIsConfigurable` | `config_test.go:371: err = <nil>, want NOTIFY_LOG_LEVEL refused` |
 | 2026-12-24 | R-03 | A stop that comes before a listener has begun to serve is a clean stop | gRPC's `Serve` compares its error with `http.ErrServerClosed`, not `grpc.ErrServerStopped` | Killed by `TestAStopThatArrivesBeforeTheListenersServeIsClean` | `Run = grpc: grpc: the server has been stopped, want a clean stop` |
+| 2026-12-25 | T044b | A dead-letter list shows only the realm's own (NR-009, [D70](../specs/001-notification-core/design-decisions.md#d70)) | the realm condition becomes always true | Killed by `TestDeadLettersAreTheRealmsNewestFirstAndFiltered` | another realm's id is listed |
+| 2026-12-25 | T044b | The dead-letter counts are of the realm's own | the realm condition becomes always true | Killed by `TestDeadLetterCountsAreOfWhatNobodyReplayed` | `rejected email Count:3`, want 2 |
+| 2026-12-25 | T044b | The counts are of what nobody replayed | the `replayed_at IS NULL` condition dropped | Killed by `TestDeadLetterCountsAreOfWhatNobodyReplayed` | `rejected email Count:3`, want 2 |
+| 2026-12-25 | T044b | The delivery history shows only the realm's own | the realm condition becomes always true | Killed by `TestDeliveriesAreTheRealmsLatestFirstAndFiltered` | another realm's delivery is listed |
+| 2026-12-25 | T044b | A recipient filter narrows to that recipient | the recipient condition becomes always true | Killed by `TestDeliveriesAreTheRealmsLatestFirstAndFiltered` | a neighbour's delivery is listed |
+| 2026-12-25 | T044b | A period takes its start and not its end | `completed_at < ?` → `<=` | Killed by `TestDeliveriesAreTheRealmsLatestFirstAndFiltered` | the delivery at the end is listed |
+| 2026-12-25 | T044b | A tenant's defaults are its realm's own | the realm condition becomes always true | Killed by `TestATenantsDefaultsAreItsOwnAndSorted` | another realm's row is listed |
+| 2026-12-25 | T044b | A replayed dead letter leaves the list | `!f.IncludeReplayed` → `f.IncludeReplayed` | Killed by `TestAParkedDeliveryIsListedUntilItIsReplayed` | `still listed after its replay` |
+| 2026-12-25 | T044b | The reason filter narrows | the reason condition becomes always true | Killed by `TestDeadLettersAreTheRealmsNewestFirstAndFiltered` | other reasons are listed |
+| 2026-12-25 | T044b | Nothing in a bus message's payload is trusted to be a time | the `CASE WHEN source = 'outbox'` around `deliver_before` dropped | Killed by `TestADeadLetterSaysWhatFailedAndCarriesNoAddress` | `invalid input syntax for type timestamp with time zone` |
+| 2026-12-25 | T044b | A page's end is not read again | the keyset `<` → `<=` | Killed by `TestDeadLettersArePagedWithoutLossWhenNewOnesArrive` | an id is listed twice |
+| 2026-12-25 | T044b | Two rows of one instant are not lost between pages | the keyset compares the time alone | **SURVIVED** `TestDeadLettersArePagedWithoutLossWhenNewOnesArrive`: the two of one instant fell inside one page | — |
+| 2026-12-25 | T044b | The same, after the pages were made to split the two | the keyset compares the time alone | Killed by `TestDeadLettersArePagedWithoutLossWhenNewOnesArrive` | one of the two is missing |
+| 2026-12-25 | T044b | A replayed failure offers no second replay in a history | the `replayed_at IS NULL` condition dropped | Killed by `TestARecipientsHistorySaysWhatBecameOfEachNotification` | `after its replay: … DeadLetterID` |
+| 2026-12-25 | T044b | A split delivery is told by its parts | the `fanned_out` condition dropped | Killed by `TestARecipientsHistorySaysWhatBecameOfEachNotification` | `deliveries [email fanned_out email delivered in_app delivered]` |
+| 2026-12-25 | T044b | A notification waiting in a digest window says so | `!flushed` → `flushed` | Killed by `TestARecipientsHistorySaysWhatBecameOfEachNotification` | `deliveries [], want [email waiting_digest]` |
+| 2026-12-25 | T044b | The producer's key finds its notification | the key condition becomes always true | Killed by `TestARecipientsHistoryIsTheirsAloneAndPaged` | every notification is listed |
+| 2026-12-25 | T044b | A filter that cannot mean what it says never reaches the store | the use-case ignores the filter's `Validate` | Killed by `TestTheOperatorRefusesAQuestionBeforeTheStoreIsAsked` | `err = <nil>, want a *ValidationError` |
+| 2026-12-25 | T044b | A page is never larger than the largest | the use-case passes the limit through | Killed by `TestTheOperatorAsksTheStoreInTheCredentialsRealmAPageAtATime` | `limits 10000 and 7` |
+| 2026-12-25 | T044b | A recipient filter needs its tenant | the rule made unreachable | Killed by `TestOperatorFiltersThatCannotMeanWhatTheySayAreRefused` | `Validate blamed [], want [Tenant]` |
+| 2026-12-25 | T044b | The largest page holds | `PageSize` returns the limit over the largest | Killed by `TestAnOperatorPageHasADefaultSizeAndALargest` | `PageSize(201) = 201, want 200` |
+| 2026-12-25 | T044b | A parameter a read does not take is refused | the unknown-name check made unreachable | Killed by `TestAParameterAReadDoesNotTakeIsRefused` | `?realm=rival = 200` |
+| 2026-12-25 | T044b | A parameter given twice is refused | `> 1` → `> 2` | Killed by `TestAParameterAReadDoesNotTakeIsRefused` | `?channel=email&channel=sms = 200` |
+| 2026-12-25 | T044b | Only the first page counts | counted on every page | Killed by `TestTheDeadLetterListPassesItsFiltersAndCountsOnTheFirstPageOnly` | `a later page counted again` |
+| 2026-12-25 | T044b | A history is of one recipient named in full | the surface's completeness check made unreachable | Killed by `TestAHistoryOfNoOneInParticularIsRefused` | `= 200, want 422` |
+| 2026-12-25 | T044b | A read needs the operator's credential | a route registered without it | Killed by `TestOperatorRoutesAreClosedToEveryoneButAnOperator` | `status 200, want 401 and empty` |
 
 **Stage 11 (T048–T052), how the rows above were made.** Each row was run: the change was made to the committed file, the
 named suite run, the failure read, and the file restored. A row marked **SURVIVED** is a gap that was found and closed (and has a

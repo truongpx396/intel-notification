@@ -196,12 +196,13 @@ func TestDeadLettersArePagedWithoutLossWhenNewOnesArrive(t *testing.T) {
 		want[2], want[3] = want[3], want[2]
 	}
 
+	// Pages of three, so the two of one instant fall on either side of a page's end.
 	var got []string
 	cursor := ""
 	for range 10 {
-		page := e.listDead("aisat", domain.DeadLetterFilter{Limit: 2, Cursor: cursor})
-		if len(page.Items) > 2 {
-			t.Fatalf("a page of %d, want at most 2", len(page.Items))
+		page := e.listDead("aisat", domain.DeadLetterFilter{Limit: 3, Cursor: cursor})
+		if len(page.Items) > 3 {
+			t.Fatalf("a page of %d, want at most 3", len(page.Items))
 		}
 		got = append(got, deadIDs(page)...)
 		if cursor = page.NextCursor; cursor == "" {

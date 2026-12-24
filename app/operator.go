@@ -2,6 +2,9 @@ package app
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"slices"
 
 	notify "github.com/truongpx396/intel-notification"
 	"github.com/truongpx396/intel-notification/domain"
@@ -36,31 +39,86 @@ func NewOperator(cfg notify.Config, d Deps) (*Operator, error) {
 }
 
 // DeadLetters lists realm's dead letters, newest first.
-func (o *Operator) DeadLetters(context.Context, domain.Realm, domain.DeadLetterFilter) (domain.DeadLetterPage, error) {
-	return domain.DeadLetterPage{}, nil
+func (o *Operator) DeadLetters(ctx context.Context, realm domain.Realm, f domain.DeadLetterFilter) (domain.DeadLetterPage, error) {
+	if err := askable(realm, f.Validate()); err != nil {
+		return domain.DeadLetterPage{}, fmt.Errorf("list dead letters: %w", err)
+	}
+	f.Limit = domain.PageSize(f.Limit)
+	return o.store.DeadLetters(ctx, realm, f)
 }
 
-// DeadLetterCounts counts the dead letters nobody replayed.
-func (o *Operator) DeadLetterCounts(context.Context, domain.Realm, domain.Tenant) ([]domain.DeadLetterCount, error) {
-	return nil, nil
+// DeadLetterCounts counts the dead letters nobody replayed, of one tenant or of them all.
+func (o *Operator) DeadLetterCounts(ctx context.Context, realm domain.Realm, t domain.Tenant) ([]domain.DeadLetterCount, error) {
+	if err := askable(realm, domain.DeadLetterFilter{Tenant: t}.Validate()); err != nil {
+		return nil, fmt.Errorf("count dead letters: %w", err)
+	}
+	return o.store.DeadLetterCounts(ctx, realm, t)
 }
 
 // Deliveries lists realm's finished deliveries, the latest first.
-func (o *Operator) Deliveries(context.Context, domain.Realm, domain.DeliveryFilter) (domain.DeliveryPage, error) {
-	return domain.DeliveryPage{}, nil
+func (o *Operator) Deliveries(ctx context.Context, realm domain.Realm, f domain.DeliveryFilter) (domain.DeliveryPage, error) {
+	if err := askable(realm, f.Validate()); err != nil {
+		return domain.DeliveryPage{}, fmt.Errorf("list deliveries: %w", err)
+	}
+	f.Limit = domain.PageSize(f.Limit)
+	return o.store.Deliveries(ctx, realm, f)
 }
 
 // RecipientHistory lists what one recipient was sent, and what became of each.
-func (o *Operator) RecipientHistory(context.Context, domain.Identity, domain.HistoryQuery) (domain.RecipientHistory, error) {
-	return domain.RecipientHistory{}, nil
+func (o *Operator) RecipientHistory(ctx context.Context, id domain.Identity, q domain.HistoryQuery) (domain.RecipientHistory, error) {
+	whole := id.Validate()
+	if whole != nil {
+		whole = invalid("Recipient", "a tenant and a recipient, each with a kind and an id", whole)
+	}
+	if err := errors.Join(whole, q.Validate()); err != nil {
+		return domain.RecipientHistory{}, fmt.Errorf("recipient history: %w", err)
+	}
+	q.Limit = domain.PageSize(q.Limit)
+	return o.store.RecipientHistory(ctx, id, q)
 }
 
-// TenantPreferences returns what was set for a tenant.
-func (o *Operator) TenantPreferences(context.Context, domain.Realm, domain.Tenant) ([]domain.TenantPreference, error) {
-	return nil, nil
+// TenantPreferences returns what was set for a tenant, which is nothing until an operator sets it.
+func (o *Operator) TenantPreferences(ctx context.Context, realm domain.Realm, t domain.Tenant) ([]domain.TenantPreference, error) {
+	var named error
+	if t.Kind == "" || t.ID == "" {
+		named = invalid("Tenant", "kind and id must both be set", domain.ErrEmptyIdentity)
+	}
+	if err := askable(realm, named); err != nil {
+		return nil, fmt.Errorf("tenant preferences: %w", err)
+	}
+	return o.store.TenantPreferences(ctx, realm, t)
 }
 
 // Listing is what a realm can send: its topics with their defaults, and the channels there are.
-func (o *Operator) Listing(context.Context, domain.Realm) (domain.CatalogListing, error) {
-	return domain.CatalogListing{}, nil
+func (o *Operator) Listing(ctx context.Context, realm domain.Realm) (domain.CatalogListing, error) {
+	if err := askable(realm, nil); err != nil {
+		return domain.CatalogListing{}, fmt.Errorf("catalog listing: %w", err)
+	}
+	topics, err := o.topics.List(ctx, realm)
+	if err != nil {
+		return domain.CatalogListing{}, fmt.Errorf("catalog listing: %w", err)
+	}
+	out := domain.CatalogListing{Channels: slices.Sorted(slices.Values(o.channels.Kinds()))}
+	for _, topic := range topics {
+		def, found, err := o.topics.Lookup(ctx, realm, topic)
+		if err != nil {
+			return domain.CatalogListing{}, fmt.Errorf("catalog listing: %w", err)
+		}
+		if found { // one removed between the two reads is not listed
+			out.Topics = append(out.Topics, domain.TopicListing{Topic: topic, Def: def})
+		}
+	}
+	return out, nil
+}
+
+// askable is the error of a question about realm: that the realm is none, or what else is wrong with it.
+func askable(realm domain.Realm, rest error) error {
+	if err := realm.Validate(); err != nil {
+		return errors.Join(invalid("Realm", err.Error(), nil), rest)
+	}
+	return rest
+}
+
+func invalid(field, message string, sentinel error) error {
+	return &domain.ValidationError{Problems: []domain.Problem{{Field: field, Message: message, Err: sentinel}}}
 }

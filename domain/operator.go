@@ -165,14 +165,72 @@ type CatalogListing struct {
 
 // PageSize is the number of items a list returns for a limit that was asked for.
 func PageSize(limit int) int {
+	switch {
+	case limit <= 0:
+		return DefaultOperatorPage
+	case limit > MaxOperatorPage:
+		return MaxOperatorPage
+	}
 	return limit
 }
 
 // Validate reports every rule f breaks, as a *ValidationError, or nil.
-func (f DeadLetterFilter) Validate() error { return nil }
+func (f DeadLetterFilter) Validate() error {
+	var v ValidationError
+	optionalTenant(&v, f.Tenant)
+	switch f.Reason {
+	case "", ReasonMaxAttempts, ReasonRejected, ReasonPoison:
+	default:
+		v.add("Reason", "is max_attempts, rejected or poison", nil)
+	}
+	notNegative(&v, f.Limit)
+	return v.err()
+}
 
 // Validate reports every rule f breaks, as a *ValidationError, or nil.
-func (f DeliveryFilter) Validate() error { return nil }
+func (f DeliveryFilter) Validate() error {
+	var v ValidationError
+	optionalTenant(&v, f.Tenant)
+	if f.Recipient != (Recipient{}) {
+		if f.Recipient.Kind == "" || f.Recipient.ID == "" {
+			v.add("Recipient", "kind and id must both be set", ErrEmptyIdentity)
+		}
+		if f.Tenant == (Tenant{}) {
+			v.add("Tenant", "is required with a recipient: an id means nothing outside its tenant", ErrEmptyIdentity)
+		}
+	}
+	switch f.Outcome {
+	case "", OutcomeDelivered, OutcomeSuppressed, OutcomeNoAddress, OutcomeMaxAttempts, OutcomeRejected,
+		OutcomeExpired, OutcomeCanceled, OutcomeDroppedQuota, OutcomeFannedOut:
+	default:
+		v.add("Outcome", "is not an outcome a delivery ends in", nil)
+	}
+	if !f.Since.IsZero() && !f.Until.IsZero() && !f.Until.After(f.Since) {
+		v.add("Until", "must be after Since", nil)
+	}
+	notNegative(&v, f.Limit)
+	return v.err()
+}
 
 // Validate reports every rule q breaks, as a *ValidationError, or nil.
-func (q HistoryQuery) Validate() error { return nil }
+func (q HistoryQuery) Validate() error {
+	var v ValidationError
+	if len(q.IdemKey) > MaxIdemKeyBytes {
+		v.add("IdemKey", "is longer than any key that is accepted", nil)
+	}
+	notNegative(&v, q.Limit)
+	return v.err()
+}
+
+// optionalTenant refuses half a tenant: it would narrow nothing, or nothing that exists.
+func optionalTenant(v *ValidationError, t Tenant) {
+	if t != (Tenant{}) && (t.Kind == "" || t.ID == "") {
+		v.add("Tenant", "kind and id must both be set, or neither", ErrEmptyIdentity)
+	}
+}
+
+func notNegative(v *ValidationError, limit int) {
+	if limit < 0 {
+		v.add("Limit", "cannot be negative", nil)
+	}
+}

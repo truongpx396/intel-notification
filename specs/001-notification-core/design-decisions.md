@@ -1972,6 +1972,32 @@ Measured (PostgreSQL 16 in Docker, `fsync` on, four alternating rounds of the tw
 Held by `TestClaimTakesCriticalWorkBeforeAnOlderBacklog` and `TestClaimSkipsACriticalRowAnotherClaimerHolds`;
 `make verify-schema` TEST 12 holds that no index covers a column a claim writes.
 
+## D70 — An operator reads one realm, and what happened rather than what was said · *from building*
+
+**Decision.** The operator's reads (T044b) have ports of their own, `ports.OperatorReads` over
+`ports.OperatorStore`, and change nothing. The realm is the credential's. Every statement on a table only workers
+read (queue, history, dead letters, digest windows, tenant defaults) states it first, and a recipient's inbox rows
+are read under that recipient's own scope. Lists are newest first, continued by a keyset cursor, at most 200 a page.
+A read takes the parameters it names and refuses any other. A list carries no payload, data, body or address; one
+recipient's history adds each notification's title, so it can be recognised.
+
+**Alternative.** A policy per realm that lets an operator's role read across recipients under row-level security.
+The service serves with one role, so the same role that answers a recipient could then read every inbox of a realm
+by setting one variable. Or leave operators to SQL.
+
+**What goes wrong without it.** "Did they get it?" is answered with SQL against production, by a person whose
+query is the only thing holding it to one realm. A misspelled filter silently dropped shows every tenant's rows as
+one tenant's. Without an index on the realm and the time, one page of history sorts every row the realm has kept:
+61 ms on a million rows and growing with them, against 0.05 ms with it (PostgreSQL 16 in Docker, one laptop).
+
+**What it costs.** Two indexes, one of them on the delivery history, which every delivery writes: about 125 bytes
+more of write-ahead log per delivery (some 10%), with no change in throughput or latency beyond the spread between
+alternating benchmark rounds. A recipient's titles are now readable with an operator token.
+
+Held by the tests of `adapters/driven/postgres/operator_integration_test.go`, which read another realm's and
+another recipient's rows to see them absent, `TestAParameterAReadDoesNotTakeIsRefused` and
+`TestOperatorRoutesAreClosedToEveryoneButAnOperator`.
+
 ## Open decisions
 
 

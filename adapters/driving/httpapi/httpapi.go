@@ -198,6 +198,13 @@ func New(d Deps, opts ...Option) (http.Handler, error) {
 		if d.Catalog != nil {
 			mux.HandleFunc("PUT /admin/recipients/addresses", s.operator(s.putAddresses))
 		}
+		if d.Reads != nil {
+			mux.HandleFunc("GET /admin/notifications/dead-letters", s.operator(s.deadLetters))
+			mux.HandleFunc("GET /admin/notifications/deliveries", s.operator(s.deliveries))
+			mux.HandleFunc("GET /admin/tenants/{tenant_kind}/{tenant_id}/preferences", s.operator(s.tenantDefaults))
+			mux.HandleFunc("GET /admin/recipients/notifications", s.operator(s.recipientHistory))
+			mux.HandleFunc("GET /admin/catalog", s.operator(s.listing))
+		}
 	}
 	if len(d.Webhooks) > 0 {
 		mux.HandleFunc("POST /webhooks/{channel}/{provider}", s.webhook)
@@ -303,7 +310,7 @@ func (s *server) fail(w http.ResponseWriter, err error) {
 		// Absent and someone else's are one answer, and it does not repeat the id (NR-008).
 		writeError(w, http.StatusNotFound, "not found")
 	case errors.Is(err, domain.ErrInvalidCursor):
-		writeError(w, http.StatusBadRequest, "the cursor is not one this inbox issued")
+		writeError(w, http.StatusBadRequest, "the cursor is not one this list issued")
 	case errors.Is(err, domain.ErrNotReplayable):
 		writeError(w, http.StatusConflict, "this dead letter holds no delivery to replay: the producer must resend it")
 	case isRefusal(err):

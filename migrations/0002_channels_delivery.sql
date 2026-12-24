@@ -85,6 +85,9 @@ CREATE TABLE dead_letters_2026m11 PARTITION OF dead_letters
 CREATE INDEX dead_letters_unreplayed_idx
     ON dead_letters (realm, tenant_kind, tenant_id, channel, reason, created_at DESC)
     WHERE replayed_at IS NULL;
+-- An operator's list, newest first across a realm, replayed ones included (D70).
+CREATE INDEX dead_letters_recent_idx
+    ON dead_letters (realm, created_at DESC, id DESC);
 CREATE INDEX dead_letters_recipient_idx
     ON dead_letters (realm, tenant_kind, tenant_id, recipient_kind, recipient_id);
 
