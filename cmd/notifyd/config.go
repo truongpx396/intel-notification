@@ -144,6 +144,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	e.RedisURL = str("NOTIFY_REDIS_URL", "")
 	num("NOTIFY_SHARDS", &e.Shards)
 	num("NOTIFY_CLAIM_BATCH", &e.ClaimBatch)
+	num("NOTIFY_DISPATCH_CONCURRENCY", &e.DispatchConcurrency)
 	num("NOTIFY_MAX_ATTEMPTS", &e.MaxAttempts)
 	num("NOTIFY_DIGEST_MAX", &e.DigestMax)
 	num("NOTIFY_UNREAD_CAP", &e.UnreadCap)

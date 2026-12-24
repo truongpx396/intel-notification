@@ -1028,6 +1028,10 @@ record and not in silence:
   resolved, so a bounce that lands while a delivery waits for its retry is honoured.
 - **A claimed batch is handled concurrently**, one goroutine per claim, and a handler's panic is raised again
   in the caller's goroutine once the others have finished.
+- **`Run` is a bounded pool, not a batch at a time.** It claims for at most `DispatchConcurrency` deliveries in
+  flight (default `ClaimBatch`), asking each shard in turn for no more than are free, so one send that takes its
+  whole timeout holds one place and not every shard's next claim, and no claim's lease runs while it waits for
+  one. A write that fails makes the pass count as idle. `Drain` still handles one batch and returns.
 
 **Alternative.** The ceiling enforced only where a failure is recorded, which is how the contract's list of
 steps reads. Faults in ports terminal (`no_address` for an address book that is down, `rejected` for a

@@ -47,13 +47,14 @@ func sendBudget(lease time.Duration) time.Duration { return lease - min(lease/5,
 // sent, because a worker that dies on every attempt never reaches the place where a
 // failed one is counted.
 //
-// A claimed batch is handled concurrently, one goroutine per claim, because the lease
-// of the whole batch runs from the claim: handled one by one, a batch of 100 slow
+// What is claimed is handled concurrently, one goroutine per claim, because the lease
+// of a whole batch runs from the claim: handled one by one, a batch of 100 slow
 // sends outlives ClaimLease although no single send does, and the later deliveries are
-// re-driven while the first worker is still going to send them. Each claim's work, its
-// send included, runs under a deadline short of the lease (sendBudget), so a send that
-// would outlive the lease is cancelled and recorded as a retry while the lease is held,
-// and never re-driven while it is still going.
+// re-driven while the first worker is still going to send them. Run claims no more than
+// Config.DispatchConcurrency allows, so what is claimed is being worked on. Each claim's
+// work, its send included, runs under a deadline short of the lease (sendBudget), so a
+// send that would outlive the lease is cancelled and recorded as a retry while the lease
+// is held, and never re-driven while it is still going.
 type Dispatcher struct {
 	cfg          notify.Config
 	channels     ports.ChannelRegistry
@@ -143,17 +144,25 @@ func (d *Dispatcher) Wake() {
 	}
 }
 
-// Run implements ports.Dispatcher. It makes a pass over every shard, then waits, and
-// returns nil when ctx ends.
+// Run implements ports.Dispatcher. It claims from each shard in turn, as many
+// deliveries as its workers are free to take, and hands each to one of
+// Config.DispatchConcurrency workers. It returns nil when ctx ends and the deliveries
+// in flight have ended.
 //
-// The wait is adaptive (D22): none after a pass that filled a batch, since more is
-// waiting; the floor after a pass that found some; and, after one that found nothing,
-// a wait that doubles from the floor up to Config.PollInterval. A wake, or a signal
-// from the listener, ends the wait at once and starts the doubling again. A pass is
-// one claim per shard, so a shard with a deep backlog does not hold the others back.
+// A delivery that takes long holds its own worker and nothing else: a claim is made as
+// soon as any worker is free, and never for more than are free, so a claim's lease is
+// not spent waiting for one.
 //
-// Run is one loop. More throughput is more loops, in this process or another:
-// claims are SKIP LOCKED leases, so any number may run side by side (D19).
+// The wait between passes is adaptive (D22): none after a claim that returned all it
+// asked for, since more is waiting; the floor after a pass that found some; and, after
+// one that found nothing, a wait that doubles from the floor up to Config.PollInterval.
+// A wake, or a signal from the listener, ends the wait at once and starts the doubling
+// again. A pass is one claim per shard, so a shard with a deep backlog does not hold the
+// others back. A write that fails makes the pass count as idle, so a database that
+// cannot record is not drained into leases.
+//
+// Run is one claimer. More throughput is more workers, or more processes: claims are
+// SKIP LOCKED leases, so any number may run side by side (D19).
 func (d *Dispatcher) Run(ctx context.Context) error {
 	var signals <-chan struct{}
 	if d.cfg.ListenNotify {
@@ -165,11 +174,22 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 		}
 	}
 
+	pool := newWorkers(d.cfg.DispatchConcurrency, d.report)
+	defer pool.drain() // in flight is finished and recorded before Run returns
+
 	ceiling := d.cfg.PollInterval
 	floor := min(pollFloor, ceiling)
 	interval := floor
 	for ctx.Err() == nil {
-		worked, full := d.pass(ctx)
+		select {
+		case <-pool.broken:
+			return nil // drain raises it
+		default:
+		}
+		worked, full := d.pass(ctx, pool)
+		if pool.failing.Load() {
+			worked, full = false, false
+		}
 		var wait time.Duration
 		switch {
 		case full:
@@ -188,6 +208,9 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 		for {
 			select {
 			case <-ctx.Done():
+				timer.Stop()
+				return nil
+			case <-pool.broken:
 				timer.Stop()
 				return nil
 			case <-timer.C:
@@ -211,24 +234,47 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 	return nil
 }
 
-// pass drains one batch from every shard, starting at a random one so that workers
-// started together do not all contend for the same shard first. It reports whether
-// any shard had work and whether any filled its batch.
-func (d *Dispatcher) pass(ctx context.Context) (worked, full bool) {
+// pass claims once from every shard, starting at a random one so that workers started
+// together do not all contend for the same shard first, each claim for as many as are
+// free to handle. It reports whether any shard had work and whether any returned all it
+// was asked for.
+func (d *Dispatcher) pass(ctx context.Context, pool *workers) (worked, full bool) {
 	shards := d.cfg.Shards
 	start := int(d.rnd()*float64(shards)) % shards
+	topics := &topicCache{registry: d.topics}
 	for i := range shards {
 		if ctx.Err() != nil {
 			return worked, full
 		}
-		n, err := d.Drain(ctx, domain.Shard((start+i)%shards), d.cfg.ClaimBatch)
+		n, ok := pool.take(ctx, d.cfg.ClaimBatch)
+		if !ok {
+			return worked, full
+		}
+		claims, deadline, err := d.claim(ctx, domain.Shard((start+i)%shards), n)
 		if err != nil && ctx.Err() == nil {
 			d.report(err)
 		}
-		worked = worked || n > 0
-		full = full || n >= d.cfg.ClaimBatch
+		pool.release(n - len(claims))
+		for _, c := range claims {
+			pool.start(func() error { return d.handle(ctx, topics, c, deadline) })
+		}
+		worked = worked || len(claims) > 0
+		full = full || len(claims) >= n
 	}
 	return worked, full
+}
+
+// claim takes up to max deliveries from the shard, with the deadline their work has.
+func (d *Dispatcher) claim(ctx context.Context, shard domain.Shard, max int) ([]domain.Claim, time.Time, error) {
+	start := d.clock.Now()
+	claims, err := d.queue.Claim(ctx, shard, max, d.cfg.ClaimLease)
+	d.observe(domain.MetricClaimDuration, d.clock.Now().Sub(start), nil)
+	// The lease runs from the claim, so the budget is counted from before it was made.
+	deadline := start.Add(sendBudget(d.cfg.ClaimLease))
+	if err != nil {
+		return nil, deadline, fmt.Errorf("drain shard %d: %w", shard, err)
+	}
+	return claims, deadline, nil
 }
 
 // Drain implements ports.Dispatcher. It claims up to max deliveries from the shard
@@ -244,13 +290,9 @@ func (d *Dispatcher) Drain(ctx context.Context, shard domain.Shard, max int) (in
 	if shard < 0 || max < 1 {
 		return 0, fmt.Errorf("drain: shard %d and batch %d: a shard is not negative and a batch has at least one delivery", shard, max)
 	}
-	start := d.clock.Now()
-	claims, err := d.queue.Claim(ctx, shard, max, d.cfg.ClaimLease)
-	d.observe(domain.MetricClaimDuration, d.clock.Now().Sub(start), nil)
-	// The lease runs from the claim, so the budget is counted from before it was made.
-	deadline := start.Add(sendBudget(d.cfg.ClaimLease))
+	claims, deadline, err := d.claim(ctx, shard, max)
 	if err != nil {
-		return 0, fmt.Errorf("drain shard %d: %w", shard, err)
+		return 0, err
 	}
 	if len(claims) == 0 {
 		return 0, nil

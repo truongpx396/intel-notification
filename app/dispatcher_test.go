@@ -37,6 +37,7 @@ type loopQueue struct {
 	onClaim func()
 	// finishHook is called before a Finish is recorded, outside the lock: it may block, to hold a delivery in flight.
 	finishHook func(domain.Claim)
+	finishErr  error // what every Finish answers
 	finished   []domain.Finish
 	retried    []string // each retry's last error
 }
@@ -59,7 +60,8 @@ func (q *loopQueue) Claim(_ context.Context, shard domain.Shard, max int, _ time
 	if script == nil {
 		return nil, nil
 	}
-	return script(idx/q.shards, shard)
+	claims, err := script(idx/q.shards, shard)
+	return claims[:min(len(claims), max)], err // a queue never returns more than it is asked for
 }
 
 func (q *loopQueue) Finish(_ context.Context, c domain.Claim, f domain.Finish) (bool, error) {
@@ -71,6 +73,9 @@ func (q *loopQueue) Finish(_ context.Context, c domain.Claim, f domain.Finish) (
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.finishErr != nil {
+		return false, q.finishErr
+	}
 	q.finished = append(q.finished, f)
 	return true, nil
 }
@@ -812,5 +817,33 @@ func TestRunClaimsNoMoreThanItsWorkersCanTake(t *testing.T) {
 		release <- struct{}{}
 		release <- struct{}{}
 		_ = stop()
+	})
+}
+
+// A database that takes claims and cannot record outcomes is not drained into leases: a pass whose writes
+// fail counts as idle, however full it was.
+func TestRunBacksOffWhenOutcomesCannotBeWritten(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newLoopFx(t)
+		f.q.finishErr = errors.New("the database is read only")
+		f.q.script = func(pass int, shard domain.Shard) ([]domain.Claim, error) {
+			// A full batch every pass, for long enough to see the wait: a loop that did not back off would
+			// run through them at once, and the bound makes that a failure and not a hang.
+			if shard == 0 && pass < 50 {
+				return []domain.Claim{expiredClaim("a", f.clock), expiredClaim("b", f.clock)}, nil
+			}
+			return nil, nil
+		}
+		stop := run(t, f.build())
+		time.Sleep(100 * time.Millisecond)
+		_ = stop()
+		got := gaps(f.q.passTimes())
+		if len(got) < 3 || got[1] < 10*time.Millisecond || got[2] <= got[1] {
+			t.Fatalf("gaps = %v, want the wait to grow while nothing can be recorded", got)
+		}
+		if len(f.errs.all()) == 0 {
+			t.Error("a write that failed was not reported")
+		}
 	})
 }

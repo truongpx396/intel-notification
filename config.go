@@ -26,10 +26,12 @@ type Config struct {
 	StoreDSN string // PostgreSQL
 	RedisURL string // pre-check, live stream, quota counters
 
-	Shards              int           // 16. Changeable online (D11)
-	ClaimLease          time.Duration // 5m. A send is bounded to the lease less a fifth, at most 30s less (D59)
-	ClaimBatch          int           // 100
-	DispatchConcurrency int           // a stub
+	Shards     int           // 16. Changeable online (D11)
+	ClaimLease time.Duration // 5m. A send is bounded to the lease less a fifth, at most 30s less (D59)
+	ClaimBatch int           // 100
+	// DispatchConcurrency is ClaimBatch: how many deliveries a worker process handles at once. Each uses a
+	// database connection for moments, so the pool in StoreDSN (pool_max_conns) need not be this large.
+	DispatchConcurrency int
 	PollInterval        time.Duration // 500ms: the idle ceiling on claim latency (D22)
 	ListenNotify        bool          // false. Transactional NOTIFY wakeups; see D22 before enabling
 
@@ -87,6 +89,7 @@ func (c Config) WithDefaults() Config {
 	c.Shards = orDefault(c.Shards, 16)
 	c.ClaimLease = orDefault(c.ClaimLease, 5*time.Minute)
 	c.ClaimBatch = orDefault(c.ClaimBatch, 100)
+	c.DispatchConcurrency = orDefault(c.DispatchConcurrency, c.ClaimBatch)
 	c.PollInterval = orDefault(c.PollInterval, 500*time.Millisecond)
 	c.MaxAttempts = orDefault(c.MaxAttempts, 5)
 	c.BackoffBase = orDefault(c.BackoffBase, 10*time.Second)
@@ -140,6 +143,7 @@ func (c Config) Validate() error {
 	}{
 		{"Shards", e.Shards},
 		{"ClaimBatch", e.ClaimBatch},
+		{"DispatchConcurrency", e.DispatchConcurrency},
 		{"MaxAttempts", e.MaxAttempts},
 		{"DigestMax", e.DigestMax},
 		{"UnreadCap", e.UnreadCap},
