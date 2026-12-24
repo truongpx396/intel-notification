@@ -77,3 +77,25 @@ func TestHTMLFromTextEscapesAndKeepsTheLines(t *testing.T) {
 		t.Errorf("HTMLFromText = %q, want %q", got, want)
 	}
 }
+
+// The check escapes the templates a body defines as well as the body, and executes none of it: a body
+// that would loop for a very long time when rendered is still checked at once.
+func TestSavingAnHTMLTemplateChecksTheTemplatesItDefinesAndRunsNone(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		body string
+		ok   bool
+	}{
+		"a defined template":             {`{{define "row"}}<li>{{.}}</li>{{end}}<ul>{{range .items}}{{template "row" .}}{{end}}</ul>`, true},
+		"a defined template that breaks": {`{{define "row"}}<a href="{{.}}{{end}}{{template "row" .}}`, false},
+		"a loop that would not end":      {`<p>{{range 2000000000}}{{end}}</p>`, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			err := domain.Template{Ref: "r", Channel: "email", Locale: "en", Body: tc.body}.ValidateFor(domain.FormatHTML)
+			if tc.ok && err != nil || !tc.ok && !errors.Is(err, domain.ErrInvalidTemplate) {
+				t.Errorf("ValidateFor = %v, want ok %v", err, tc.ok)
+			}
+		})
+	}
+}

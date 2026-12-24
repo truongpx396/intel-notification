@@ -3,6 +3,8 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"html"
+	htmltemplate "html/template"
 	"io"
 	"maps"
 	"reflect"
@@ -306,8 +308,13 @@ func ExecuteTemplate(name, body string, data any) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return runTemplate(name, data, t.Execute)
+}
+
+// runTemplate runs a parsed template over data into a bounded output.
+func runTemplate(name string, data any, execute func(io.Writer, any) error) (string, error) {
 	w := &boundedWriter{limit: MaxRenderedBytes}
-	if err := t.Execute(w, data); err != nil {
+	if err := execute(w, data); err != nil {
 		if errors.Is(err, errTooLarge) {
 			return "", invalid("%s writes more than %d bytes", name, MaxRenderedBytes)
 		}
@@ -367,21 +374,99 @@ func checkData(v any) error {
 	return nil
 }
 
-// ValidateFor is Validate for a channel whose body is read as format.
-func (t Template) ValidateFor(format BodyFormat) error { return t.Validate() }
+// ValidateFor is Validate for a channel whose body is read as format: an HTML body must
+// also be one that can be escaped, so that what is saved can be sent.
+func (t Template) ValidateFor(format BodyFormat) error {
+	if err := t.Validate(); err != nil {
+		return err
+	}
+	if format != FormatHTML {
+		return nil
+	}
+	if err := checkHTML(t.Body); err != nil {
+		var v ValidationError
+		v.add("Body", err.Error(), ErrInvalidTemplate)
+		return v.err()
+	}
+	return nil
+}
 
-// HTMLFromText is plain text as the body of an HTML message.
-func HTMLFromText(s string) string { return s }
+// parseHTML parses body as parseTemplate does, restrictions and all, into a template that
+// escapes what it writes for the HTML around it.
+func parseHTML(name, body string) (*htmltemplate.Template, error) {
+	if _, err := parseTemplate(name, body); err != nil {
+		return nil, err
+	}
+	t, err := htmltemplate.New(name).Option("missingkey=error").Funcs(templateFuncs).Parse(body)
+	if err != nil {
+		return nil, invalid("%s: %v", name, err)
+	}
+	return t, nil
+}
+
+// checkName is the template that calls the body in checkHTML; a body's own definitions cannot take it.
+const checkName = "notify\x00check"
+
+// checkHTML reports whether body can be escaped. html/template finds what it cannot when
+// it first runs a template, and running one over no data would fail for its keys and could
+// loop; so the body is called from a branch that is never taken, which is escaped with
+// everything it calls and executes nothing.
+func checkHTML(body string) error {
+	t, err := parseHTML("body", body)
+	if err != nil {
+		return err
+	}
+	check, err := htmltemplate.New(checkName).Funcs(templateFuncs).Parse(`{{if false}}{{template "body" .}}{{end}}`)
+	if err != nil {
+		return err
+	}
+	// The body, and every template it defines.
+	for _, each := range t.Templates() {
+		if each.Tree == nil {
+			continue
+		}
+		if _, err := check.AddParseTree(each.Name(), each.Tree); err != nil {
+			return invalid("body: %v", err)
+		}
+	}
+	if err := check.Execute(io.Discard, nil); err != nil {
+		return invalid("body cannot be escaped as HTML: %v", err)
+	}
+	return nil
+}
+
+// HTMLFromText is plain text as the body of an HTML message: escaped, so that nothing in
+// it is markup, with its line breaks kept.
+func HTMLFromText(s string) string {
+	s = strings.ReplaceAll(html.EscapeString(s), "\r\n", "\n")
+	return strings.ReplaceAll(s, "\n", "<br>\n")
+}
+
+// ExecuteHTMLTemplate is ExecuteTemplate for an HTML body: what the data carries is escaped
+// for the place it is written to, so it shows as words and cannot become markup, a script
+// or a javascript: link.
+func ExecuteHTMLTemplate(name, body string, data any) (string, error) {
+	t, err := parseHTML(name, body)
+	if err != nil {
+		return "", err
+	}
+	return runTemplate(name, data, t.Execute)
+}
 
 // Render returns the content of t for req: its subject and body, and its structured data, each string
-// run as a template over the request's data (or, for a digest, over its members).
+// run as a template over the request's data (or, for a digest, over its members). A body for an HTML
+// channel (req.BodyFormat) escapes what the data carries; the subject and the data are not markup.
 func (t Template) Render(req RenderRequest) (RenderedContent, error) {
 	root := renderRoot(req)
 	subject, err := ExecuteTemplate("subject", t.Subject, root)
 	if err != nil {
 		return RenderedContent{}, err
 	}
-	body, err := ExecuteTemplate("body", t.Body, root)
+	execute := ExecuteTemplate
+	if req.BodyFormat == FormatHTML {
+		execute = ExecuteHTMLTemplate
+	}
+	body, err := execute("body", t.Body, root)
 	if err != nil {
 		return RenderedContent{}, err
 	}

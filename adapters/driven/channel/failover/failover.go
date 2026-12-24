@@ -75,6 +75,9 @@ func (c *Channel) Capabilities() domain.ChannelCapabilities {
 		out.NeedsSubject = out.NeedsSubject || mc.NeedsSubject
 		out.NeedsAddress = out.NeedsAddress || mc.NeedsAddress
 		out.RichContent = out.RichContent || mc.RichContent
+		if mc.BodyFormat == domain.FormatHTML {
+			out.BodyFormat = domain.FormatHTML
+		}
 		out.InboxBacked = out.InboxBacked && mc.InboxBacked
 		out.Dedup = min(out.Dedup, mc.Dedup)
 		window = min(window, mc.DedupWindow)

@@ -362,7 +362,7 @@ func (d *Dispatcher) handle(ctx context.Context, topics *topicCache, c domain.Cl
 		return d.fail(ctx, c, 0, "topic: "+err.Error())
 	}
 	req := domain.RenderRequest{Realm: e.Identity.Realm, Tenant: e.Identity.Tenant, Topic: e.Topic,
-		Channel: e.Channel, Locale: addr.Locale, Digest: members}
+		Channel: e.Channel, Locale: addr.Locale, Digest: members, BodyFormat: caps.BodyFormat}
 	if known {
 		req.TemplateRef = def.TemplateRef
 	}
@@ -381,6 +381,9 @@ func (d *Dispatcher) handle(ctx context.Context, topics *topicCache, c domain.Cl
 			return d.finish(ctx, c, domain.OutcomeRejected, "", "no template, and the notification carries no fallback copy: "+err.Error())
 		}
 		content = domain.RenderedContent{Subject: n.Title, Body: n.Body}
+		if caps.BodyFormat == domain.FormatHTML {
+			content.Body = domain.HTMLFromText(n.Body)
+		}
 	default:
 		return d.fail(ctx, c, 0, "render: "+err.Error())
 	}

@@ -159,7 +159,7 @@ func (c *Channel) Capabilities() domain.ChannelCapabilities {
 	if level != domain.DedupProvider {
 		window = 0
 	}
-	return domain.ChannelCapabilities{NeedsSubject: true, NeedsAddress: true, Dedup: level, DedupWindow: window}
+	return domain.ChannelCapabilities{NeedsSubject: true, NeedsAddress: true, BodyFormat: domain.FormatHTML, Dedup: level, DedupWindow: window}
 }
 
 // NormalizeAddress implements ports.AddressNormalizer: the domain of an address is
