@@ -521,3 +521,38 @@ func TestRunConsumesUntilTheContextEnds(t *testing.T) {
 		t.Fatal("the consumption was not stopped")
 	}
 }
+
+// D35. A body that names a tenant and a recipient is recorded under them, however else it is
+// wrong, so that erasing the recipient finds it. One that names only part, or nothing, is
+// recorded under no one.
+func TestPoisonIsRecordedUnderWhoTheBodyNames(t *testing.T) {
+	t.Parallel()
+	w1, u1 := domain.Tenant{Kind: "workspace", ID: "w1"}, domain.Recipient{Kind: "user", ID: "u1"}
+	cases := []struct {
+		name      string
+		data      []byte
+		tenant    domain.Tenant
+		recipient domain.Recipient
+	}{
+		{"no idem_key", body(func(m map[string]any) { delete(m, "idem_key") }), w1, u1},
+		{"a field of the wrong type", body(func(m map[string]any) { m["data"] = "not an object" }), w1, u1},
+		{"no recipient", body(func(m map[string]any) { delete(m, "recipient") }), domain.Tenant{}, domain.Recipient{}},
+		{"an empty tenant id", body(func(m map[string]any) { m["tenant"] = map[string]string{"kind": "workspace", "id": ""} }), domain.Tenant{}, domain.Recipient{}},
+		{"not JSON", []byte(`{"recipient":{"kind":"user","id":"u1"`), domain.Tenant{}, domain.Recipient{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			w := newWorld(t)
+			w.ingest.Handle(t.Context(), w.msg(subjectFor("alpha", tenant), tc.data))
+			w.sink.mu.Lock()
+			defer w.sink.mu.Unlock()
+			if len(w.sink.rows) != 1 {
+				t.Fatalf("%d dead letters, want 1", len(w.sink.rows))
+			}
+			if got := w.sink.rows[0]; got.Tenant != tc.tenant || got.Recipient != tc.recipient {
+				t.Errorf("recorded under %+v / %+v, want %+v / %+v", got.Tenant, got.Recipient, tc.tenant, tc.recipient)
+			}
+		})
+	}
+}
