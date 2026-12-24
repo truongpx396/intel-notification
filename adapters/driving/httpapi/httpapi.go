@@ -79,6 +79,10 @@ type Deps struct {
 // Option configures the surface.
 type Option func(*server)
 
+// WithAdminUI serves the admin page at /admin/ui/: static files that call the operator routes with the token
+// their user types (D71). It needs Deps.Operator and Deps.Reads. Off unless asked for.
+func WithAdminUI() Option { return func(s *server) { s.adminUI = true } }
+
 // WithErrorHandler is given every fault of the engine's own that the surface hides from the caller.
 func WithErrorHandler(h func(error)) Option { return func(s *server) { s.onError = h } }
 
@@ -126,6 +130,7 @@ type server struct {
 	metrics   ports.Metrics   // nil: nothing is counted
 	streams   <-chan struct{} // closed when live streams are to end; nil: never
 	limits    streamLimits
+	adminUI   bool
 
 	depsMu sync.Mutex
 	down   map[string]bool // dependencies that only degrade, and whether they failed their last probe

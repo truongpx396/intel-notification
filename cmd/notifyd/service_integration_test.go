@@ -147,6 +147,7 @@ type serviceOpts struct {
 	before func(*pgtest.DB)
 	// unstarted builds the service and leaves Run to the test.
 	unstarted bool
+	adminUI   bool
 }
 
 func startServiceWith(t *testing.T, o serviceOpts) *world {
@@ -216,6 +217,7 @@ VALUES ('local', 'email', 'resend', 0, $1::jsonb, $2)`,
 			"NOTIFY_PUBLIC_URL":             "http://notify.example.test",
 			"NOTIFY_UNSUBSCRIBE_KEYS":       "k1=" + write("unsub-key", strings.Repeat("u", 40)),
 			"NOTIFY_OPERATOR_TOKENS":        operatorTokens,
+			"NOTIFY_ADMIN_UI":               strconv.FormatBool(o.adminUI),
 			"NOTIFY_POLL_INTERVAL":          "50ms",
 			"NOTIFY_INGEST_NATS_URL":        o.natsURL,
 			"NOTIFY_INGEST_REPLICAS":        o.natsReplicas,
@@ -513,6 +515,28 @@ func TestAnOperatorReadsWhatTheServiceDid(t *testing.T) {
 	w.operatorGet("/admin/tenants/workspace/w1/preferences", &defaults)
 	if defaults.Preferences == nil || len(defaults.Preferences) != 0 {
 		t.Errorf("defaults %+v, want none set", defaults.Preferences)
+	}
+}
+
+// T044c through the service: the admin page is there when the service is told to serve it, and not before.
+func TestTheServiceServesTheAdminPageOnlyWhenAskedTo(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		on   bool
+		want int
+	}{{true, http.StatusOK}, {false, http.StatusNotFound}} {
+		t.Run(strconv.FormatBool(tc.on), func(t *testing.T) {
+			t.Parallel()
+			w := startServiceWith(t, serviceOpts{adminUI: tc.on})
+			r, err := http.Get("http://" + w.svc.HTTPAddr() + "/admin/ui/")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Body.Close()
+			if r.StatusCode != tc.want {
+				t.Errorf("GET /admin/ui/ = %d, want %d", r.StatusCode, tc.want)
+			}
+		})
 	}
 }
 

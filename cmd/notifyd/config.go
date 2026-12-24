@@ -49,6 +49,8 @@ type Config struct {
 	RecipientAud      string
 	ProducerAud       string
 	OperatorTokens    []RealmRef
+	// AdminUI serves the admin page at /admin/ui/ on the REST surface (D71).
+	AdminUI bool
 	// ResendWebhookSecrets are the secrets Resend signs each realm's webhooks with: more than one for a realm
 	// while a secret is rotated.
 	ResendWebhookSecrets []RealmRef
