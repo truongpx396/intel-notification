@@ -465,7 +465,7 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, channels ports
 		return err
 	}
 	httpDeps.Webhooks = webhooks
-	streams, endStreams := context.WithCancel(context.Background())
+	streams, endStreams := context.WithCancel(context.WithoutCancel(ctx))
 	s.closers = append(s.closers, endStreams)
 	handler, err := httpapi.New(httpDeps, httpapi.WithErrorHandler(fault("http")), httpapi.WithMetrics(metrics), httpapi.WithStreamsUntil(streams))
 	if err != nil {
