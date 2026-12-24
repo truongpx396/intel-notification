@@ -1950,6 +1950,7 @@ by restoring the stub (`retire-stub`), because the tests were written while Dock
 | 2026-12-24 | R-22 | the delivery history keeps what a key still guards | no floor for `DeliveryLogRetention` | Killed by `TestConfigValidate` | Validate blamed [], want [DeliveryLogRetention] |
 | 2026-12-24 | R-22 | a dead letter is kept while its key guards it | no floor for `DeadLetterRetention` | Killed by `TestConfigValidate` | Validate blamed [], want [DeadLetterRetention] |
 | 2026-12-24 | R-22 | a retry comes while its key still guards | no ceiling on `BackoffCeiling` | Killed by `TestConfigValidate` | Validate blamed [], want [BackoffCeiling] |
+| 2026-12-24 | R-23 | a shard count a shard cannot name is refused | no upper bound on `Shards` | Killed by `TestConfigValidate` | `config_test.go`: Validate blamed [], want [Shards]: shard 32768 would be shard -32768 |
 
 **Stage 11 (T048–T052), how the rows above were made.** Each row was run: the change was made to the committed file, the
 named suite run, the failure read, and the file restored. A row marked **SURVIVED** is a gap that was found and closed (and has a

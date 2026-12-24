@@ -276,7 +276,7 @@ func (m *Manager) build(ctx context.Context, row domain.ChannelProvider, used ma
 // fingerprint names what a channel is built from: the Spec a factory is handed, credential included. Only
 // the hash is kept, so a credential lives no longer than the channel that uses it.
 func fingerprint(s Spec) ([sha256.Size]byte, error) {
-	encoded, err := json.Marshal(s) // a map's keys are written sorted
+	encoded, err := json.Marshal(s) //nolint:gosec // G117: hashed below and dropped, never written anywhere. A map's keys are written sorted
 	if err != nil {
 		return [sha256.Size]byte{}, err
 	}

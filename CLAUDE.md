@@ -24,7 +24,8 @@ make build             # go build ./...
 make test              # unit tests: -race -shuffle=on, no Docker
 make test-integration  # -tags integration, PostgreSQL 16 via Testcontainers (needs Docker)
 make verify-schema     # migrations + schema assertions on a throwaway PG16 (needs Docker)
-make lint              # golangci-lint v2: depguard boundaries, paralleltest, goimports
+make lint              # golangci-lint v2: depguard boundaries, paralleltest, gosec, goimports
+make vuln              # govulncheck with go.mod's toolchain (needs the network)
 make arch-lint         # go-arch-lint: the hexagon's dependency graph
 make lint-sql          # migration hygiene (BEGIN/COMMIT, header comment, numbering)
 make proto-lint proto-check proto-breaking   # the gRPC proto: buf lint, generated code current, no breaking change (needs buf)

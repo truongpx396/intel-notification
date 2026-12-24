@@ -304,6 +304,6 @@ GoLand's gopls mode), add the tag:
 
 ## Versions
 
-Go 1.26 (`go.mod`, toolchain `go1.26.8`), PostgreSQL 16 (`postgres:16-alpine`), Redis 7 (`redis:7-alpine`),
+Go 1.26 (`go.mod`, toolchain `go1.26.12`), PostgreSQL 16 (`postgres:16-alpine`), Redis 7 (`redis:7-alpine`),
 Testcontainers-go v0.44, pgx v5.11, go-redis v9.23, golangci-lint v2.14, go-arch-lint v1.19, Playwright 1.63 on Node 24, TypeScript 7.
 Bump them together, and run `make ci` and `make e2e-list` after.

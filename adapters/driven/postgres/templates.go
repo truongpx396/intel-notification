@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/jackc/pgx/v5"
@@ -285,7 +286,7 @@ func (t *Templates) ActivateTemplate(ctx context.Context, realm domain.Realm, v 
 			return fmt.Errorf("%w: realm %q, template %q, channel %q, locale %q, version %d",
 				domain.ErrUnknownTemplate, realm, v.Ref, v.Channel, v.Locale, v.Version)
 		}
-		withVersion := append(args[:6:6], v.Version)
+		withVersion := slices.Concat(args[:6], []any{v.Version})
 		if _, err := tx.Exec(ctx, `UPDATE notification_templates SET active = false WHERE `+templateKeySQL+` AND active AND version <> $7`, withVersion...); err != nil {
 			return err
 		}

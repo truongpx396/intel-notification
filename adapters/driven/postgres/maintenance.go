@@ -560,11 +560,11 @@ func (s *Store) QueueDepth(ctx context.Context) (map[domain.Shard]int64, error) 
 	}
 	depth := map[domain.Shard]int64{}
 	var (
-		shard   int
+		shard   domain.Shard
 		waiting int64
 	)
 	if _, err := pgx.ForEachRow(rows, []any{&shard, &waiting}, func() error {
-		depth[domain.Shard(shard)] = waiting
+		depth[shard] = waiting
 		return nil
 	}); err != nil {
 		return nil, fmt.Errorf("queue depth: %w", err)

@@ -124,12 +124,12 @@ func (k *Keys) Has(realm domain.Realm) bool { _, ok := k.realms[realm]; return o
 // fetch reads and parses realm's JWKS. A set with no usable key is a failure, and says so: it would
 // otherwise verify no one, silently.
 func (k *Keys) fetch(ctx context.Context, rk *realmKeys) (domain.KeySet, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rk.url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rk.url, nil) //nolint:gosec // G704: the URL is the operator's binding, never a caller's
 	if err != nil {
 		return domain.KeySet{}, err
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := k.client.Do(req)
+	resp, err := k.client.Do(req) //nolint:gosec // G704: the same URL
 	if err != nil {
 		return domain.KeySet{}, err
 	}

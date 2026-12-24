@@ -248,6 +248,7 @@ func TestFirstPrincipalUsesTheFirstThatFindsCredentials(t *testing.T) {
 	if got, err := auth.FirstPrincipal(none, named("second"), named("third"))(context.Background()); err != nil || got != "second" {
 		t.Errorf("= %q, %v, want second", got, err)
 	}
+	//nolint:gocritic // dupOption: twice the same func is the case, since neither has a credential
 	if got, err := auth.FirstPrincipal(none, none)(context.Background()); !errors.Is(err, auth.ErrNoCredentials) || got != "" {
 		t.Errorf("= %q, %v, want ErrNoCredentials", got, err)
 	}

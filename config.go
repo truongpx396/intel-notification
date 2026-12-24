@@ -158,6 +158,10 @@ func (c Config) Validate() error {
 		}
 	}
 
+	if e.Shards > domain.MaxShards {
+		add("Shards", "must be at most %d, got %d", domain.MaxShards, e.Shards)
+	}
+
 	// IdempotencyWindow is not here: its own floor covers it.
 	for _, d := range []struct {
 		field string

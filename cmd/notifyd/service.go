@@ -220,7 +220,7 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (*Service, error) 
 	if cfg.MetricsAddr != "" {
 		series := prometheus.New()
 		metrics = series
-		if err := s.serveMetrics(series.Handler()); err != nil {
+		if err := s.serveMetrics(ctx, series.Handler()); err != nil {
 			return nil, err
 		}
 	}
@@ -269,10 +269,16 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (*Service, error) 
 	return s, nil
 }
 
+// listenTCP binds addr. ctx bounds the bind, a name lookup included, and not the listener.
+func listenTCP(ctx context.Context, addr string) (net.Listener, error) {
+	var lc net.ListenConfig
+	return lc.Listen(ctx, "tcp", addr)
+}
+
 // serveMetrics binds the listener /metrics is served on. It has no authentication: what it says is
 // counts by channel, route and outcome, and nothing of a recipient, and it belongs on an internal network.
-func (s *Service) serveMetrics(handler http.Handler) error {
-	ln, err := net.Listen("tcp", s.cfg.MetricsAddr)
+func (s *Service) serveMetrics(ctx context.Context, handler http.Handler) error {
+	ln, err := listenTCP(ctx, s.cfg.MetricsAddr)
 	if err != nil {
 		return fmt.Errorf("listen on %s for metrics: %w", s.cfg.MetricsAddr, err)
 	}
@@ -542,7 +548,7 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, topics *cache.
 	if err != nil {
 		return fmt.Errorf("build the REST surface: %w", err)
 	}
-	s.httpLn, err = net.Listen("tcp", cfg.HTTPAddr)
+	s.httpLn, err = listenTCP(ctx, cfg.HTTPAddr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", cfg.HTTPAddr, err)
 	}
@@ -582,7 +588,7 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, topics *cache.
 	grpcserver.NewCatalog(catalogPort, adminPort, auth.RealmOf, grpcserver.WithCatalogErrorHandler(fault("grpc catalog"))).Register(s.grpcSrv)
 	s.health = health.NewServer() // SERVING until the shutdown turns it
 	healthpb.RegisterHealthServer(s.grpcSrv, s.health)
-	s.grpcLn, err = net.Listen("tcp", cfg.GRPCAddr)
+	s.grpcLn, err = listenTCP(ctx, cfg.GRPCAddr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", cfg.GRPCAddr, err)
 	}

@@ -305,7 +305,7 @@ func (d *Dispatcher) pass(ctx context.Context, pool *workers) (worked, full bool
 		if !ok {
 			return worked, full
 		}
-		claims, deadline, err := d.claim(ctx, domain.Shard((start+i)%shards), n)
+		claims, deadline, err := d.claim(ctx, domain.Shard((start+i)%shards), n) //nolint:gosec // G115: Validate caps Shards at domain.MaxShards
 		if err != nil && ctx.Err() == nil {
 			d.report(err)
 		}

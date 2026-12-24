@@ -68,7 +68,7 @@ var templateFuncs = template.FuncMap{
 	"title":    func(v any) string { return titleCase(text(v)) },
 	"trim":     func(v any) string { return strings.TrimSpace(text(v)) },
 	"join":     joinList,
-	"default":  func(def, v any) any { return orDefaultValue(def, v) },
+	"default":  orDefaultValue,
 	"truncate": truncate,
 }
 

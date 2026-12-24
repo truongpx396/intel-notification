@@ -5,7 +5,7 @@
 # SUPERUSER nor BYPASSRLS).
 
 # Pinned to the toolchain go.mod names, so the image builds what CI tests.
-FROM golang:1.26.8-trixie AS build
+FROM golang:1.26.12-trixie AS build
 WORKDIR /src
 COPY go.* ./
 RUN go mod download

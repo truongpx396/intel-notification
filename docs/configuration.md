@@ -47,6 +47,7 @@ Because zero means "default", the count rules below only ever reject a negative 
 
 - an empty or malformed `Realm` (library mode); an empty `StoreDSN` or `RedisURL`
 - `Shards`, `ClaimBatch`, `DispatchConcurrency`, `MaxAttempts`, `DigestMax`, `UnreadCap` or `MaxInlineRecipients` below 1
+- `Shards` over 32767: a shard is a `smallint`
 - any duration that is not positive
 - `BackoffCeiling < BackoffBase`, or `BackoffCeiling > IdempotencyWindow`
 - `IdempotencyWindow < 24h`, or `PreCheckTTL > IdempotencyWindow`

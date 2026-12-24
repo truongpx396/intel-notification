@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"time"
 
@@ -15,10 +16,9 @@ import (
 // Sub-millisecond time is dropped, not rounded.
 func uuidV7(at time.Time, entropy [10]byte) string {
 	var b [16]byte
-	ms := uint64(at.UnixMilli())
-	for i := range 6 {
-		b[i] = byte(ms >> (8 * (5 - i)))
-	}
+	var ms [8]byte
+	binary.BigEndian.PutUint64(ms[:], uint64(at.UnixMilli())) //nolint:gosec // G115: no time before 1970 is minted
+	copy(b[:6], ms[2:])
 	copy(b[6:], entropy[:])
 	b[6] = b[6]&0x0f | 0x70 // version 7
 	b[8] = b[8]&0x3f | 0x80 // variant 10

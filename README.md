@@ -212,6 +212,7 @@ make test              # unit tests: -race -shuffle=on, no Docker, no network
 make verify-schema     # migrations + schema assertions on a throwaway PostgreSQL 16 (Docker)
 make test-integration  # the adapters and use-cases against PostgreSQL 16 via Testcontainers (Docker)
 make test-pg-next      # both of those again on PostgreSQL 17 (Docker); CI runs 16 and 17
+make vuln              # known vulnerabilities the code can reach (needs the network)
 make ci                # everything CI runs today
 ```
 

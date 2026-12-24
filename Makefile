@@ -104,6 +104,13 @@ lint: ## golangci-lint: depguard boundaries, parallel-test rules, formatting
 	@command -v golangci-lint >/dev/null || { echo "golangci-lint not installed: https://golangci-lint.run/docs/welcome/install/"; exit 1; }
 	golangci-lint run ./...
 
+# Needs the network: it downloads the tool and reads the vulnerability database (vuln.go.dev). It judges the
+# standard library of the toolchain go.mod names, which is what CI and the image build with.
+GOVULNCHECK_VERSION ?= v1.8.0
+.PHONY: vuln
+vuln: ## Known vulnerabilities the code can reach, in modules and the standard library
+	GOTOOLCHAIN=$$(sed -n 's/^toolchain //p' go.mod) go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
+
 arch-lint: ## go-arch-lint: the hexagonal dependency graph
 	@command -v go-arch-lint >/dev/null || { echo "go-arch-lint not installed: go install github.com/fe3dback/go-arch-lint@v1.19.0"; exit 1; }
 	go-arch-lint check
@@ -185,4 +192,4 @@ docs-links: ## Fail on a relative markdown link with no target on disk
 	if [ $$fail -eq 0 ]; then echo "links OK"; else echo "dangling links above"; exit 1; fi
 
 .PHONY: ci
-ci: lint-sql verify-schema docs-links proto-lint proto-check proto-breaking build test test-integration lint arch-lint e2e-list ## Everything CI runs today
+ci: lint-sql verify-schema docs-links proto-lint proto-check proto-breaking build test test-integration lint arch-lint vuln e2e-list ## Everything CI runs today
