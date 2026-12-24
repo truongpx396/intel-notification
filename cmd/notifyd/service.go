@@ -27,6 +27,7 @@ import (
 	"github.com/truongpx396/intel-notification/adapters/driven/channel/inapp"
 	"github.com/truongpx396/intel-notification/adapters/driven/channel/providers"
 	"github.com/truongpx396/intel-notification/adapters/driven/channel/webhook"
+	"github.com/truongpx396/intel-notification/adapters/driven/metrics/prometheus"
 	"github.com/truongpx396/intel-notification/adapters/driven/postgres"
 	"github.com/truongpx396/intel-notification/adapters/driven/redis"
 	"github.com/truongpx396/intel-notification/adapters/driven/secrets"
@@ -48,13 +49,17 @@ type Service struct {
 	pool *pgxpool.Pool
 	rdb  *goredis.Client
 
-	httpSrv  *http.Server
-	httpLn   net.Listener
-	grpcSrv  *grpc.Server
-	grpcLn   net.Listener
-	loops    []namedLoop
-	closers  []func()
-	closeOne sync.Once
+	httpSrv *http.Server
+	httpLn  net.Listener
+	grpcSrv *grpc.Server
+	grpcLn  net.Listener
+	// metricsSrv serves /metrics apart from the surfaces, so what a scraper reads is never reachable
+	// where a recipient is.
+	metricsSrv *http.Server
+	metricsLn  net.Listener
+	loops      []namedLoop
+	closers    []func()
+	closeOne   sync.Once
 }
 
 type namedLoop struct {
@@ -67,7 +72,12 @@ type systemClock struct{}
 func (systemClock) Now() time.Time { return time.Now() }
 
 // MetricsAddr is where /metrics is served, once Build has returned; empty when it is off.
-func (s *Service) MetricsAddr() string { return "" }
+func (s *Service) MetricsAddr() string {
+	if s.metricsLn == nil {
+		return ""
+	}
+	return s.metricsLn.Addr().String()
+}
 
 // HTTPAddr is where the REST surface listens, once Build has returned; empty for a role with none.
 func (s *Service) HTTPAddr() string {
@@ -183,31 +193,41 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (*Service, error) 
 		audience = grpcclient.NewDirectory(conns)
 	}
 
+	// -- what is counted, and where a scraper reads it
+	var metrics ports.Metrics // nil: NOTIFY_METRICS_ADDR is off, and nothing is counted
+	if cfg.MetricsAddr != "" {
+		series := prometheus.New()
+		metrics = series
+		if err := s.serveMetrics(series.Handler()); err != nil {
+			return nil, err
+		}
+	}
+
 	// -- the workers
 	var waker ports.Waker
 	if cfg.Role != "api" {
 		dispatcher, err := app.NewDispatcher(engine, app.Deps{
 			Channels: channels, Topics: pg.Topics, Renderer: pg.Templates, Addresses: pg.Addresses,
 			Store: pg.Store, Queue: pg.Queue, Suppressions: pg.Suppressions, Quotas: quota, QuotaPolicies: pg.Quotas,
-			Clock: clock, Listener: s.listener(engine, pool),
+			Clock: clock, Listener: s.listener(engine, pool), Metrics: metrics,
 		}, app.WithErrorHandler(fault("dispatcher")))
 		if err != nil {
 			return nil, fmt.Errorf("build the dispatcher: %w", err)
 		}
 		waker = dispatcher
-		maintenance, err := app.NewMaintenance(engine, app.Deps{Maintenance: pg.Maintenance, Clock: clock},
+		maintenance, err := app.NewMaintenance(engine, app.Deps{Maintenance: pg.Maintenance, Clock: clock, Metrics: metrics},
 			app.WithMaintenanceErrorHandler(fault("maintenance")),
 			app.WithPreflightWarningHandler(func(w domain.PreflightWarning) { log.Warn("database preflight", "code", w.Code, "message", w.Message) }))
 		if err != nil {
 			return nil, fmt.Errorf("build the maintenance jobs: %w", err)
 		}
-		flusher, err := app.NewDigestFlusher(engine, app.Deps{Digests: pg.Digests, Maintenance: pg.Maintenance, Clock: clock}, app.WithFlushErrorHandler(fault("digest flush")))
+		flusher, err := app.NewDigestFlusher(engine, app.Deps{Digests: pg.Digests, Maintenance: pg.Maintenance, Clock: clock, Metrics: metrics}, app.WithFlushErrorHandler(fault("digest flush")))
 		if err != nil {
 			return nil, fmt.Errorf("build the digest flusher: %w", err)
 		}
 		expander, err := app.NewBroadcastExpander(engine, app.Deps{
 			Channels: channels, Topics: pg.Topics, Prefs: pg.Prefs, Quotas: quota, QuotaPolicies: pg.Quotas,
-			Audience: audience, Store: pg.Store, Waker: waker, Clock: clock,
+			Audience: audience, Store: pg.Store, Waker: waker, Clock: clock, Metrics: metrics,
 		}, app.WithBroadcastErrorHandler(fault("broadcast expansion")))
 		if err != nil {
 			return nil, fmt.Errorf("build the broadcast expander: %w", err)
@@ -219,12 +239,27 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (*Service, error) 
 
 	// -- the surfaces
 	if cfg.Role != "worker" {
-		if err := s.surfaces(ctx, pg, channels, stream, precheck, quota, audience, signer, clock, waker); err != nil {
+		if err := s.surfaces(ctx, pg, channels, stream, precheck, quota, audience, signer, clock, waker, metrics); err != nil {
 			return nil, err
 		}
 	}
 	ok = true
 	return s, nil
+}
+
+// serveMetrics binds the listener /metrics is served on. It has no authentication: what it says is
+// counts by channel, route and outcome, and nothing of a recipient, and it belongs on an internal network.
+func (s *Service) serveMetrics(handler http.Handler) error {
+	ln, err := net.Listen("tcp", s.cfg.MetricsAddr)
+	if err != nil {
+		return fmt.Errorf("listen on %s for metrics: %w", s.cfg.MetricsAddr, err)
+	}
+	s.metricsLn = ln
+	s.closers = append(s.closers, func() { _ = ln.Close() })
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", handler)
+	s.metricsSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
+	return nil
 }
 
 // checkRole refuses a database role that skips row-level security.
@@ -336,7 +371,7 @@ func providerFactories(topics ports.TopicRegistry, links email.UnsubscribeLinks)
 
 // surfaces builds the REST and gRPC servers and binds their listeners.
 func (s *Service) surfaces(ctx context.Context, pg *postgres.All, channels ports.ChannelRegistry, stream *redis.Stream,
-	precheck ports.PreCheck, quota ports.QuotaCounter, audience ports.AudienceResolver, signer *domain.UnsubscribeSigner, clock ports.Clock, waker ports.Waker) error {
+	precheck ports.PreCheck, quota ports.QuotaCounter, audience ports.AudienceResolver, signer *domain.UnsubscribeSigner, clock ports.Clock, waker ports.Waker, metrics ports.Metrics) error {
 	cfg, log := s.cfg, s.log
 	engine := cfg.Engine.WithDefaults()
 	fault := func(what string) func(error) {
@@ -430,7 +465,7 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, channels ports
 		return err
 	}
 	httpDeps.Webhooks = webhooks
-	handler, err := httpapi.New(httpDeps, httpapi.WithErrorHandler(fault("http")))
+	handler, err := httpapi.New(httpDeps, httpapi.WithErrorHandler(fault("http")), httpapi.WithMetrics(metrics))
 	if err != nil {
 		return fmt.Errorf("build the REST surface: %w", err)
 	}
@@ -453,7 +488,9 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, channels ports
 	unary, streamIc := auth.RealmInterceptors(cfg.Bindings, principal,
 		auth.WithDenied(func(p string) { log.Warn("a producer with no realm binding was refused", "principal", p) }),
 		auth.WithFault(func(err error) { log.Info("a producer's credentials were refused", "reason", err.Error()) }))
-	serverOpts := []grpc.ServerOption{grpc.ChainUnaryInterceptor(unary), grpc.ChainStreamInterceptor(streamIc)}
+	// Counting is outermost, so a call the realm interceptor refuses is counted too.
+	countUnary, countStream := grpcserver.MetricsInterceptors(metrics)
+	serverOpts := []grpc.ServerOption{grpc.ChainUnaryInterceptor(countUnary, unary), grpc.ChainStreamInterceptor(countStream, streamIc)}
 	if creds, err := s.grpcCredentials(); err != nil {
 		return err
 	} else if creds != nil {
@@ -548,6 +585,15 @@ func (s *Service) Run(ctx context.Context) error {
 			fail("grpc", s.grpcSrv.Serve(s.grpcLn))
 		}()
 	}
+	if s.metricsSrv != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.metricsSrv.Serve(s.metricsLn); !errors.Is(err, http.ErrServerClosed) {
+				fail("metrics", err)
+			}
+		}()
+	}
 
 	<-ctx.Done()
 	stopCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
@@ -563,6 +609,10 @@ func (s *Service) Run(ctx context.Context) error {
 		case <-stopCtx.Done():
 			s.grpcSrv.Stop()
 		}
+	}
+	// The scraper's listener goes last, so the last counts of a shutdown can still be read.
+	if s.metricsSrv != nil {
+		_ = s.metricsSrv.Close()
 	}
 	wg.Wait()
 	mu.Lock()

@@ -886,7 +886,7 @@ func TestADeadLetteredDeliveryIsScrapedFromMetrics(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("%v", err)
 	}
-	for _, want := range []string{`notify_grpc_requests_total{code="OK",method="/notify.v1.Notifier/Notify"} 1`, `notify_deliveries_total{channel="in_app",outcome="delivered"} 1`, "notify_dispatch_claim_duration_seconds_count "} {
+	for _, want := range []string{`notify_grpc_requests_total{code="OK",method="/notify.v1.Notifier/Notify"} 1`, `notify_deliveries_total{channel="email",outcome="rejected"} 1`, "notify_dispatch_claim_duration_seconds_count "} {
 		if !strings.Contains(body, want) {
 			t.Errorf("/metrics has no %q", want)
 		}

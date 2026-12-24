@@ -153,6 +153,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 
 	c.HTTPAddr = str("NOTIFY_HTTP_ADDR", ":8080")
 	c.GRPCAddr = str("NOTIFY_GRPC_ADDR", ":9090")
+	if c.MetricsAddr = str("NOTIFY_METRICS_ADDR", ":9100"); strings.EqualFold(c.MetricsAddr, "off") {
+		c.MetricsAddr = ""
+	}
 	c.PublicURL = strings.TrimRight(str("NOTIFY_PUBLIC_URL", ""), "/")
 	c.Role = strings.ToLower(str("NOTIFY_ROLE", "all"))
 	if c.Role != "all" && c.Role != "api" && c.Role != "worker" {
