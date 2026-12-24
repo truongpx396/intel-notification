@@ -47,6 +47,7 @@ type settings struct {
 	notify        bool
 	retireLock    time.Duration
 	defaultLocale string
+	templateTTL   time.Duration
 	owner         *pgxpool.Pool // nil: the store's own pool makes and drops partitions
 }
 
@@ -92,9 +93,12 @@ func WithOwnerPool(pool *pgxpool.Pool) Option {
 	return func(s *settings) { s.owner = pool }
 }
 
-// WithTemplateTTL is how long the renderer keeps which version of a template is active.
+// WithTemplateTTL makes the renderer keep which template version answers a request for d, and ask the
+// database nothing within it (D66). An activation through the same Templates is seen by the next render; one
+// made through another, or by another process, once d passes. The default, zero, asks at every render.
+// Parsed templates are kept either way.
 func WithTemplateTTL(d time.Duration) Option {
-	return func(*settings) { _ = d }
+	return func(s *settings) { s.templateTTL = d }
 }
 
 // defaultRetireLockTimeout is how long RetirePartitions waits for the lock a drop needs.

@@ -187,12 +187,11 @@ func normalizeEmail(v string) string {
 
 // Deliver implements ports.Channel.
 //
-// A non-essential topic carries the RFC 8058 one-click headers and a footer with
-// the same link. If the channel cannot learn whether the topic is essential, or
-// cannot make the link, the delivery waits for it as a fault: sending without the
-// headers would be the compliance failure. A topic the registry does not know is
-// treated as non-essential, so uncertainty falls on the side of the unsubscribe
-// link.
+// A delivery that is not essential carries the RFC 8058 one-click headers and a
+// footer with the same link. If the link cannot be made, the delivery waits for it
+// as a fault: sending without the headers would be the compliance failure.
+// Essential is what the dispatcher read of the topic, and false for one it did not
+// find, so uncertainty falls on the side of the unsubscribe link.
 //
 // An address that is not exactly one mailbox is the address's problem and is
 // suppressed before a provider is asked; an empty one is a data fault and is
@@ -211,7 +210,7 @@ func (c *Channel) Deliver(ctx context.Context, d domain.Delivery) (domain.Delive
 	}
 
 	m := Mail{To: to, Subject: d.Content.Subject, HTML: d.Content.Body, IdemKey: d.IdemKey}
-	{
+	if !d.Essential {
 		link, err := c.links.For(ctx, d)
 		if err != nil {
 			return domain.DeliveryResult{Outcome: domain.Retry, Detail: "email: make the unsubscribe link: " + err.Error()}, nil

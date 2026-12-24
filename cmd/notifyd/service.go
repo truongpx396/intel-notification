@@ -25,6 +25,7 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
 	notify "github.com/truongpx396/intel-notification"
+	"github.com/truongpx396/intel-notification/adapters/driven/cache"
 	"github.com/truongpx396/intel-notification/adapters/driven/channel/email"
 	"github.com/truongpx396/intel-notification/adapters/driven/channel/inapp"
 	"github.com/truongpx396/intel-notification/adapters/driven/channel/providers"
@@ -143,7 +144,7 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (*Service, error) 
 	}
 
 	engine := cfg.Engine.WithDefaults()
-	pgOpts := []postgres.Option{postgres.WithDefaultLocale(engine.DefaultLocale)}
+	pgOpts := []postgres.Option{postgres.WithDefaultLocale(engine.DefaultLocale), postgres.WithTemplateTTL(catalogTTL)}
 	if engine.ListenNotify {
 		pgOpts = append(pgOpts, postgres.WithNotify())
 	}
@@ -156,6 +157,7 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (*Service, error) 
 		pgOpts = append(pgOpts, postgres.WithOwnerPool(owner))
 	}
 	pg := postgres.NewAll(pool, pgOpts...)
+	topics := cache.NewTopics(pg.Topics, pg.Topics, catalogTTL)
 	var clock ports.Clock = systemClock{}
 	fault := func(what string) func(error) {
 		return func(err error) { log.Error(what, "error", err.Error()) }
@@ -227,7 +229,7 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (*Service, error) 
 	var waker ports.Waker
 	if cfg.Role != "api" {
 		dispatcher, err := app.NewDispatcher(engine, app.Deps{
-			Channels: channels, Topics: pg.Topics, Renderer: pg.Templates, Addresses: pg.Addresses,
+			Channels: channels, Topics: topics, Renderer: pg.Templates, Addresses: pg.Addresses,
 			Store: pg.Store, Queue: pg.Queue, Suppressions: pg.Suppressions, Quotas: quota, QuotaPolicies: pg.Quotas,
 			Clock: clock, Listener: s.listener(engine, pool), Metrics: metrics,
 		}, app.WithErrorHandler(fault("dispatcher")))
@@ -246,7 +248,7 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (*Service, error) 
 			return nil, fmt.Errorf("build the digest flusher: %w", err)
 		}
 		expander, err := app.NewBroadcastExpander(engine, app.Deps{
-			Channels: channels, Topics: pg.Topics, Prefs: pg.Prefs, Quotas: quota, QuotaPolicies: pg.Quotas,
+			Channels: channels, Topics: topics, Prefs: pg.Prefs, Quotas: quota, QuotaPolicies: pg.Quotas,
 			Audience: audience, Store: pg.Store, Waker: waker, Clock: clock, Metrics: metrics,
 		}, app.WithBroadcastErrorHandler(fault("broadcast expansion")))
 		if err != nil {
@@ -259,7 +261,7 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (*Service, error) 
 
 	// -- the surfaces
 	if cfg.Role != "worker" {
-		if err := s.surfaces(ctx, pg, channels, stream, precheck, quota, audience, signer, clock, waker, metrics); err != nil {
+		if err := s.surfaces(ctx, pg, topics, channels, stream, precheck, quota, audience, signer, clock, waker, metrics); err != nil {
 			return nil, err
 		}
 	}
@@ -435,7 +437,7 @@ func providerFactories(links email.UnsubscribeLinks) map[string]providers.Factor
 }
 
 // surfaces builds the REST and gRPC servers and binds their listeners.
-func (s *Service) surfaces(ctx context.Context, pg *postgres.All, channels ports.ChannelRegistry, stream *redis.Stream,
+func (s *Service) surfaces(ctx context.Context, pg *postgres.All, topics *cache.Topics, channels ports.ChannelRegistry, stream *redis.Stream,
 	precheck ports.PreCheck, quota ports.QuotaCounter, audience ports.AudienceResolver, signer *domain.UnsubscribeSigner, clock ports.Clock, waker ports.Waker, metrics ports.Metrics) error {
 	cfg, log := s.cfg, s.log
 	engine := cfg.Engine.WithDefaults()
@@ -450,7 +452,7 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, channels ports
 		rcfg := engine
 		rcfg.Realm = realm
 		n, err := app.NewNotifier(rcfg, app.Deps{
-			Channels: channels, Topics: pg.Topics, Prefs: pg.Prefs, Quotas: quota, QuotaPolicies: pg.Quotas,
+			Channels: channels, Topics: topics, Prefs: pg.Prefs, Quotas: quota, QuotaPolicies: pg.Quotas,
 			Audience: audience, Store: pg.Store, Queue: pg.Queue, PreCheck: precheck, Waker: waker, Clock: clock,
 		})
 		if err != nil {
@@ -466,17 +468,17 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, channels ports
 	}
 
 	inbox, err := app.NewInbox(engine, app.Deps{
-		Channels: channels, Inbox: pg.Inbox, Prefs: pg.Prefs, Renderer: pg.Templates, Topics: pg.Topics,
+		Channels: channels, Inbox: pg.Inbox, Prefs: pg.Prefs, Renderer: pg.Templates, Topics: topics,
 		UnsubscribeSigner: signer, Clock: clock,
 	})
 	if err != nil {
 		return fmt.Errorf("build the Inbox: %w", err)
 	}
-	admin, err := app.NewAdmin(engine, app.Deps{Channels: channels, Maintenance: pg.Maintenance, Prefs: pg.Prefs, Topics: pg.Topics, Waker: waker, PreCheck: precheck})
+	admin, err := app.NewAdmin(engine, app.Deps{Channels: channels, Maintenance: pg.Maintenance, Prefs: pg.Prefs, Topics: topics, Waker: waker, PreCheck: precheck})
 	if err != nil {
 		return fmt.Errorf("build Admin: %w", err)
 	}
-	catalog, err := app.NewCatalog(app.Deps{Channels: channels, TopicWriter: pg.Topics, TemplateWriter: pg.Templates, AddressWriter: pg.Addresses})
+	catalog, err := app.NewCatalog(app.Deps{Channels: channels, TopicWriter: topics, TemplateWriter: pg.Templates, AddressWriter: pg.Addresses})
 	if err != nil {
 		return fmt.Errorf("build the Catalog: %w", err)
 	}
@@ -621,6 +623,10 @@ func (s *Service) grpcCredentials() (credentials.TransportCredentials, error) {
 	}
 	return credentials.NewTLS(conf), nil
 }
+
+// catalogTTL is how long a topic's definition and a template's active version are kept (D66): a change made
+// through another replica is seen here after it.
+const catalogTTL = 10 * time.Second
 
 // surfaceGrace is how long the surfaces get to finish what they are answering; a request is seconds, and a
 // client retries elsewhere.

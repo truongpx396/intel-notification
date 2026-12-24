@@ -193,7 +193,8 @@ selectors; without it only an inline list of at most `MaxInlineRecipients` is ac
 
 1. Apply the schema with `notifyd migrate`, and get a producer credential bound to your realm.
 2. `Catalog.UpsertTopic` for each topic; `Catalog.PutTemplate` + `ActivateTemplate` for each
-   (topic, channel, locale).
+   (topic, channel, locale). Each is usable at once; a later change reaches the other replicas of the
+   service within ten seconds ([D66](../specs/001-notification-core/design-decisions.md#d66)).
 3. `Catalog.PutAddresses` whenever a user's email, phone or devices change.
 4. Optionally implement the `Directory.ResolveAudience` service, if you broadcast to selectors rather
    than lists.

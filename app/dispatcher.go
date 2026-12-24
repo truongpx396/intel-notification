@@ -447,6 +447,7 @@ func (d *Dispatcher) handle(ctx context.Context, topics *topicCache, c domain.Cl
 		ID: e.ID, IdemKey: domain.DeliveryIdemKey(e.Identity, idemKeyOf(n), e.DigestID, e.Channel, addressKey),
 		Identity: e.Identity, NotificationID: e.NotificationID, DigestID: e.DigestID, Topic: e.Topic,
 		Digest: members, Channel: e.Channel, Address: addr, Content: content, Attempt: e.Attempts,
+		Essential: known && def.Essential,
 	}
 	if n != nil {
 		delivery.Notification = *n

@@ -1372,3 +1372,27 @@ func TestTheMigrateCommandPrefersTheOwnersAddress(t *testing.T) {
 		t.Errorf("migrate with the owner's address alone exits %d, want 0", code)
 	}
 }
+
+// R-19, D66. The service keeps topics for a while, and a registration through it is seen by its very next call:
+// the catalog writes through the cache the surfaces read.
+func TestATopicChangedThroughTheServiceIsSeenAtOnce(t *testing.T) {
+	t.Parallel()
+	w := startService(t, false)
+	def := domain.TopicDef{DefaultChannels: []domain.ChannelKind{"in_app"}, DefaultPriority: domain.PriorityInfo}
+	send := func(key string, priority domain.Priority) {
+		t.Helper()
+		def.DefaultPriority = priority
+		if _, err := w.catalog.UpsertTopic(t.Context(), "changing", def); err != nil {
+			t.Fatalf("register: %v", err)
+		}
+		if _, err := w.sender.Notify(t.Context(), domain.Notification{Tenant: wsTenant, Recipient: ada, Topic: "changing", IdemKey: key, Title: "Hi"}); err != nil {
+			t.Fatalf("Notify: %v", err)
+		}
+		var got string
+		if err := w.db.Admin.QueryRow(t.Context(), `SELECT priority FROM notifications WHERE idem_key = $1`, key).Scan(&got); err != nil || got != string(priority) {
+			t.Fatalf("%s was stored with priority %q, %v, want %q", key, got, err, priority)
+		}
+	}
+	send("k1", domain.PriorityInfo)
+	send("k2", domain.PriorityCritical)
+}

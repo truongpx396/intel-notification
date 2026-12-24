@@ -153,3 +153,27 @@ func TestTheRendererWithoutATTLSeesAnActivationAtOnce(t *testing.T) {
 		}
 	}
 }
+
+// R-19: a parsed template is used only for the text it was parsed from. A version number can come back with
+// other text, when rows are removed by hand and saved again.
+func TestAParsedTemplateIsNotUsedForOtherText(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	templates := NewTemplates(e.db.Owner)
+	for _, body := range []string{"first", "second"} {
+		if _, err := e.db.Admin.Exec(t.Context(), `DELETE FROM notification_templates`); err != nil {
+			t.Fatal(err)
+		}
+		tpl, err := templates.PutTemplate(t.Context(), "aisat", domain.Template{Ref: "r", Channel: "email", Locale: "en", Body: body})
+		if err == nil {
+			_, err = templates.ActivateTemplate(t.Context(), "aisat", domain.TemplateVersion{Ref: "r", Channel: "email", Locale: "en", Version: tpl.Version})
+		}
+		if err != nil || tpl.Version != 1 {
+			t.Fatalf("version %d, %v, want 1", tpl.Version, err)
+		}
+		got, err := templates.Render(t.Context(), domain.RenderRequest{Realm: "aisat", Topic: "r", Channel: "email", Locale: "en"})
+		if err != nil || got.Body != body {
+			t.Fatalf("Render = %q, %v, want %q", got.Body, err, body)
+		}
+	}
+}

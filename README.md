@@ -285,7 +285,7 @@ quotas := postgres.NewQuotas(pool)
 stream := redis.NewStream(rdb)
 
 channels.Register(inapp.New(stream))                     // adding a channel is a line, not a refactor
-channels.Register(email.New(mailer, topics, links))
+channels.Register(email.New(mailer, links))
 
 deps := app.Deps{
     Channels: channels, Topics: topics, Renderer: renderer, Addresses: addresses,

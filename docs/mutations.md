@@ -1918,6 +1918,20 @@ by restoring the stub (`retire-stub`), because the tests were written while Dock
 | 2026-12-24 | R-18 | An `api` process never opens the owner's connection | it opens it whatever its role | Killed by `TestTheServiceChecksTheOwnersRole` | `service_integration_test.go: Build = NOTIFY_PG_OWNER_DSN connects as "notify_app", which does not own the schema…, want it to start` |
 | 2026-12-24 | R-18 | A serving role cannot switch isolation off (TEST 16) | it owns the inbox | Killed by `make verify-schema` | `ERROR: FAIL: the serving role ran: ALTER TABLE notifications NO FORCE ROW LEVEL SECURITY` |
 | 2026-12-24 | R-18 | A new month is scoped for the serving role (TEST 16) | the partition is made and not scoped | Killed by `make verify-schema` | `ERROR: FAIL: a partition read by name is scoped for the serving role too` |
+| 2026-12-24 | R-19 | A topic is asked once within its TTL | the held answer is never used | Killed by `TestATopicIsAskedOnceUntilItsTTLPasses` | `cache_test.go: asked 4 times within the TTL, want once` |
+| 2026-12-24 | R-19 | An answer lapses | it never expires | Killed by `TestATopicIsAskedOnceUntilItsTTLPasses` | `cache_test.go: asked 1 times once the TTL passed, want twice` |
+| 2026-12-24 | R-19 | What was not found is not kept | a miss is kept | Killed by `TestTheTopicCacheRunsTheRegistryContract` | — |
+| 2026-12-24 | R-19 | A read overtaken by a change is not kept | the generation is not checked | Killed by `TestAReadUnderWayDuringAnUpsertIsNotKept` | `cache_test.go: the answer read before the upsert was kept` |
+| 2026-12-24 | R-19 | A registration is seen by the next read | the upsert forgets nothing | Killed by `TestAnUpsertThroughTheCacheIsSeenAtOnce` | `cache_test.go: after the upsert the cache still says {… Essential:false …}` |
+| 2026-12-24 | R-19 | The cache is bounded | the bound is a hundred times what was asked | Killed by `TestTTLHoldsAtMostItsBound` | `cache_test.go: holds 100 answers, want 10` |
+| 2026-12-24 | R-19 | A reader cannot change what the next one is given | the channel lists are not copied | Killed by `TestWhatAReaderChangesStaysTheReaders` | `cache_test.go: got {DefaultChannels:[x] Fallback:[y] …}` |
+| 2026-12-24 | R-19 | An activation is seen by the next render | the renderer forgets nothing | Killed by `TestTheRendererKeepsTheActiveVersionForItsTTL` and `TestTemplatesWithATTLRunTheRendererContract` | `roundtrips_integration_test.go: Render = "first 1", <nil>, want "second 1"` |
+| 2026-12-24 | R-19 | A parsed template is used only for its own text | any held one is used | Killed by `TestAParsedTemplateIsNotUsedForOtherText` | `roundtrips_integration_test.go: Render = "first", <nil>, want "second"` |
+| 2026-12-24 | R-19 | Within the TTL a render asks the database nothing | the TTL is not used | Killed by `TestTheRendererKeepsTheActiveVersionForItsTTL` | `roundtrips_integration_test.go: two renders within the TTL took 2 round trips, want none` |
+| 2026-12-24 | R-19 | A delivery says whether its topic is essential | the dispatcher leaves it unset | Killed by `TestADeliveryCarriesWhetherItsTopicIsEssential` | `dispatcher_essential_test.go: … Essential:false …, want one with Essential true` |
+| 2026-12-24 | R-19 | An essential email carries no unsubscribe link | every email carries one | Killed by `TestEmailMessageMatchesTheGoldenFiles` | `email_test.go: the message differs from essential.golden` |
+| 2026-12-24 | R-19 | The service's catalog writes through the cache it reads | it writes to the store past it | Killed by `TestATopicChangedThroughTheServiceIsSeenAtOnce` | `service_integration_test.go: k2 was stored with priority "info", <nil>, want "critical"` |
+| 2026-12-24 | R-19 | A render leaves the parsed data as it was | it writes its output into it | Killed by `TestACompiledTemplateRendersConcurrently` (race detector) | `template_compile_test.go: concurrent map writes` |
 
 **Stage 11 (T048–T052), how the rows above were made.** Each row was run: the change was made to the committed file, the
 named suite run, the failure read, and the file restored. A row marked **SURVIVED** is a gap that was found and closed (and has a

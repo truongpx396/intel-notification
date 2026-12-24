@@ -279,6 +279,7 @@ type Delivery struct {
 	Address        Address
 	Content        RenderedContent
 	Attempt        int
+	Essential      bool // the topic's, as the dispatcher read it: a channel adds no unsubscribe affordance (NR-015, D66)
 }
 
 // Outcome is what a channel reports.
@@ -1049,7 +1050,6 @@ package email // adapters/driven/channel/email
 // suppression, which the dispatcher checks for every channel (D13).
 type Channel struct {
 	mailer Mailer
-	topics notify.TopicRegistry
 	links  UnsubscribeLinks // signs one-(realm, tenant, recipient, topic, channel) tokens
 	dedup  notify.DedupLevel // DedupProvider for Resend (24h); DedupNone for SMTP/SES
 }
@@ -1066,7 +1066,7 @@ func (c Channel) NormalizeAddress(v string) string { return normalizeEmail(v) } 
 
 func (c Channel) Deliver(ctx context.Context, d notify.Delivery) (notify.DeliveryResult, error) {
 	m := Mail{To: d.Address.Value, Subject: d.Content.Subject, HTML: d.Content.Body, IdemKey: d.IdemKey}
-	if def, _, _ := c.topics.Lookup(ctx, d.Identity.Realm, d.Topic); !def.Essential {
+	if !d.Essential {
 		link := c.links.For(d) // one pair, signed, >= 60 days
 		m.HTML += footer(link)
 		m.Headers = map[string]string{
@@ -1403,6 +1403,11 @@ service Directory {
   rpc ResolveAudience (ResolveAudienceRequest) returns (ResolveAudienceResponse);
 }
 ```
+
+A registration is usable at once. A service replica keeps a topic's definition and a template's active version
+for up to ten seconds, so a **change** to one made through another replica reaches it within that
+([D66](../design-decisions.md#d66)); a topic or template that was not there is asked for again, never
+remembered as missing.
 
 Contract rules baked into the surface:
 

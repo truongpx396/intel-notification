@@ -28,7 +28,7 @@ go get github.com/truongpx396/intel-notification
 // 1. Register your channels. Adding one later is this line plus a file.
 reg := notify.NewChannelRegistry()
 reg.Register(inapp.New(stream))
-reg.Register(email.New(mailer, topics, links))
+reg.Register(email.New(mailer, links))
 
 // 2. Register your topics with their defaults.
 topics := notify.NewTopicRegistry()
