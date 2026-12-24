@@ -86,6 +86,9 @@ func WithMetrics(m ports.Metrics) Option { return func(s *server) { s.metrics = 
 // probe is logged at debug.
 func WithAccessLog(log *slog.Logger) Option { return func(s *server) { s.accessLog = log } }
 
+// WithStreamLimits is a stub.
+func WithStreamLimits(int, int) Option { return func(*server) {} }
+
 // WithStreamsUntil ends every live stream once ctx ends, so a server shutting down is not held open by them;
 // a client reconnects, to another replica. Nothing else is cancelled: ordinary requests finish.
 func WithStreamsUntil(ctx context.Context) Option { return func(s *server) { s.streams = ctx.Done() } }

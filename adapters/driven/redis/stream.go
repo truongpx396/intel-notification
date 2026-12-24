@@ -39,6 +39,9 @@ var (
 // a single node needs Redis 7.0 for sharded pub/sub.
 func NewStream(rdb goredis.UniversalClient) *Stream { return &Stream{rdb: rdb} }
 
+// Close is a stub.
+func (s *Stream) Close() error { return nil }
+
 // Publish implements ports.StreamPublisher. An identity with an empty component
 // or an empty notification id has nothing to nudge and is refused as permanent:
 // the key of an identity is only a scope when every part of it is set.
