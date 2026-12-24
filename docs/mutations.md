@@ -1964,6 +1964,8 @@ by restoring the stub (`retire-stub`), because the tests were written while Dock
 | 2026-12-24 | R-24 | a username that is not text is refused | only an empty text is refused | SURVIVED the first run: with a secret, a later case refused it for another reason | the test now asks for that reason and has a row with no secret |
 | 2026-12-24 | R-24 | a username that is not text is refused | the same, with the stronger test | Killed by the same | factory = <nil>, want a refusal that says "non-empty string" |
 | 2026-12-24 | R-24 | a relay's echo of the credential reaches no error | the AUTH refusal keeps the relay's words | Killed by `TestSMTPAnAuthRefusalDoesNotRepeatWhatTheRelayEchoed` | `smtp_test.go`: the error repeats the relay's echo of the credential |
+| 2026-12-24 | R-25 | a batch's connections are kept for the next | four idle connections per host, as before | Killed by `TestTheConnectionsOfABatchAreKeptForTheNext` | `webhook_pool_test.go`: the second batch of 32 opened 28 connections |
+| 2026-12-24 | R-25 | an endpoint has a bounded number of requests in flight | no `MaxConnsPerHost` | Killed by `TestTheRequestsInFlightToOneEndpointAreBounded` | request 65 arrived with 64 in flight |
 
 **Stage 11 (T048–T052), how the rows above were made.** Each row was run: the change was made to the committed file, the
 named suite run, the failure read, and the file restored. A row marked **SURVIVED** is a gap that was found and closed (and has a

@@ -137,6 +137,9 @@ func New(secret string, opts ...Option) (*Channel, error) {
 	return c, nil
 }
 
+// connsPerHost is how many connections one endpoint may have, open or idle.
+const connsPerHost = 64
+
 // newClient builds the HTTP client. It takes no proxy from the environment, because a
 // proxy would be what the connection is made to and the destination check would judge
 // the proxy; it follows no redirect, which could lead anywhere, including to an address
@@ -162,7 +165,10 @@ func (c *Channel) newClient() *http.Client {
 			DialContext:         dialer.DialContext,
 			ForceAttemptHTTP2:   true,
 			TLSHandshakeTimeout: c.timeout,
-			MaxIdleConnsPerHost: 4,
+			// A batch goes to few endpoints at once, so each keeps what a batch used for the next one,
+			// and is sent no more at once than that: the rest wait for a connection.
+			MaxIdleConnsPerHost: connsPerHost,
+			MaxConnsPerHost:     connsPerHost,
 			IdleConnTimeout:     90 * time.Second,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
