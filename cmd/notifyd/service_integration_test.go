@@ -135,6 +135,8 @@ type serviceOpts struct {
 	webhookSecret, otherWebhookSecret string
 	// previousWebhookSecret is the secret realm "local" is rotating away from: still accepted, beside the new one.
 	previousWebhookSecret string
+	// logTo takes the service's log; nil: it is discarded.
+	logTo io.Writer
 }
 
 func startServiceWith(t *testing.T, o serviceOpts) *world {
@@ -200,7 +202,11 @@ VALUES ('local', 'email', 'resend', 0, $1::jsonb, $2)`,
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	logTo := o.logTo
+	if logTo == nil {
+		logTo = io.Discard
+	}
+	log := slog.New(slog.NewJSONHandler(logTo, nil))
 	w.svc, err = Build(t.Context(), cfg, log)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
@@ -1085,4 +1091,42 @@ func TestTheMigrateCommandBuildsTheSchema(t *testing.T) {
 	if err := migrations.Check(t.Context(), db.Owner); err != nil {
 		t.Errorf("Check after = %v, want the schema", err)
 	}
+}
+
+// R-08. The service writes the access log of its REST surface to the log everything else goes to.
+func TestTheServiceLogsItsRequests(t *testing.T) {
+	t.Parallel()
+	var out syncLog
+	w := startServiceWith(t, serviceOpts{logTo: &out})
+	if status, _ := httpGet(t, "http://"+w.svc.HTTPAddr()+"/notifications/unread-count?token=hunter2"); status != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", status)
+	}
+	if err := eventually(5*time.Second, func() error {
+		if !strings.Contains(out.String(), `"route":"/notifications/unread-count"`) {
+			return errors.New("no access line yet")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("%v: %s", err, out.String())
+	}
+	if strings.Contains(out.String(), "hunter2") {
+		t.Errorf("the log holds the query: %s", out.String())
+	}
+}
+
+type syncLog struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncLog) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncLog) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
