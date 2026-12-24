@@ -53,7 +53,9 @@ solving six problems that are easy to get subtly wrong and expensive to discover
 - **NR-002**: Every notification MUST carry an idempotency key supplied by the producer. A replay of
   the same `(realm, tenant, recipient, idem_key)` within the idempotency window MUST produce no second
   record and no second delivery on any channel, and MUST report itself as a replay rather than as an
-  error. The window MUST be configurable and MUST NOT be shorter than 24 hours.
+  error. The window MUST be configurable and MUST NOT be shorter than 24 hours. A replay whose content is
+  not what the key was accepted for MUST say so on its receipt and MUST be counted, so that a reused key is
+  not mistaken for a retry.
 - **NR-003**: The system MUST write the inbox record and every planned delivery — one pending delivery
   per enabled channel, plus any digest membership — in a **single transaction**. It MUST NOT perform a
   durable write followed by best-effort delivery attempts, and MUST NOT offer an in-line delivery mode

@@ -230,7 +230,11 @@ type Receipt struct {
 	IdemKey        string
 	Applied        bool
 	InboxVisible   bool
-	Deliveries     []PlannedDelivery // what was planned on first apply; empty on replay
+	// ContentMismatch is true on a replay whose topic, title, body, data or payload are not the ones the key
+	// was accepted for: a producer is reusing a key, and what it sent will not be delivered (D68). It is not an
+	// error (NR-002).
+	ContentMismatch bool
+	Deliveries      []PlannedDelivery // what was planned on first apply; empty on replay
 }
 
 // Shard is a contention hint for claimers, NOT a correctness boundary (D11):
@@ -331,6 +335,9 @@ type BroadcastRequest struct {
 type BroadcastReceipt struct {
 	BroadcastID string
 	Applied     bool // false ⇒ this broadcast key was already accepted
+	// ContentMismatch is true on a replay that asks for another audience, other recipients or another
+	// message than the key was accepted for (D68).
+	ContentMismatch bool
 }
 
 type CancelRequest struct {
@@ -830,8 +837,10 @@ type QuotaLimits interface {
 // in the store's transaction is what decides a key is new. nil ⇒ every Notify takes the
 // durable path, and stays correct. Keys are the durable guard's key space, hashed.
 type PreCheck interface {
-	Seen(ctx context.Context, key string) (notificationID string, ok bool, err error)
-	Remember(ctx context.Context, key, notificationID string, ttl time.Duration) error // after commit ONLY
+	// The entry is the engine's own, the notification's id and a fingerprint of its content (D68): what holds
+	// it keeps it as it is.
+	Seen(ctx context.Context, key string) (entry string, ok bool, err error)
+	Remember(ctx context.Context, key, entry string, ttl time.Duration) error // after commit ONLY
 	// Forget removes the entries under keys; a key it does not hold is not an error, and a fault in its store is
 	// reported to whoever watches it and is nil, as for Seen and Remember. Erase calls it, before it erases, with
 	// the entry for each of the recipient's idempotency keys (D51).
@@ -1323,6 +1332,7 @@ message Receipt {
   bool applied = 2;
   repeated string channels = 3;
   bool inbox_visible = 4;
+  bool content_mismatch = 5;                   // a replay that says something else: none of it is delivered
 }
 message NotifyBatchRequest  { repeated Notification notifications = 1; }   // <= 500, each independent
 message NotifyBatchResponse { repeated Receipt receipts = 1; repeated string errors = 2; }
@@ -1339,7 +1349,7 @@ message BroadcastRequest {
   map<string, string> payload = 9;
   string idem_key = 10;                        // REQUIRED
 }
-message BroadcastReceipt { string broadcast_id = 1; bool applied = 2; }
+message BroadcastReceipt { string broadcast_id = 1; bool applied = 2; bool content_mismatch = 3; }
 
 message NotificationRef { Tenant tenant = 1; Recipient recipient = 2; string idem_key = 3; }
 message CancelReceipt   { bool matched = 1; int32 canceled = 2; int32 in_flight = 3; }

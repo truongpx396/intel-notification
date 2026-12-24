@@ -54,9 +54,10 @@ func (s *server) broadcast(w http.ResponseWriter, r *http.Request, _ domain.Real
 		return
 	}
 	writeJSON(w, http.StatusAccepted, struct {
-		BroadcastID string `json:"broadcast_id"`
-		Applied     bool   `json:"applied"`
-	}{receipt.BroadcastID, receipt.Applied})
+		BroadcastID     string `json:"broadcast_id"`
+		Applied         bool   `json:"applied"`
+		ContentMismatch bool   `json:"content_mismatch"`
+	}{receipt.BroadcastID, receipt.Applied, receipt.ContentMismatch})
 }
 
 // replay re-drives one dead letter, once: a second call is the same call (D43).

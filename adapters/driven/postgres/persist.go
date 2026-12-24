@@ -24,11 +24,16 @@ INSERT INTO notify_idem (realm, tenant_kind, tenant_id, recipient_kind, recipien
 VALUES ($1, $2, $3, $4, $5, $6, $7::uuid, $8, $8)
 ON CONFLICT (realm, tenant_kind, tenant_id, recipient_kind, recipient_id, idem_key) DO NOTHING`
 
-// replaySQL reads the notification a replayed key was accepted as, and whether it
-// is visible in the inbox. Under the identity's scope, like every read of the
-// inbox row.
+// replaySQL reads the notification a replayed key was accepted as, whether it is
+// visible in the inbox, and whether what arrives now under the key says something
+// else than that row does (D68): its topic, title, body, data and payload, the data
+// compared as jsonb. A row that retention has already removed cannot be compared
+// and reads as the same. Under the identity's scope, like every read of the inbox
+// row.
 const replaySQL = `
-SELECT g.notification_id::text, coalesce(n.inbox_visible, false)
+SELECT g.notification_id::text, coalesce(n.inbox_visible, false),
+       n.id IS NOT NULL AND (n.topic, n.title, n.body, n.data, n.payload)
+           IS DISTINCT FROM ($7::text, $8::text, $9::text, $10::jsonb, $11::jsonb)
   FROM notify_idem g
   LEFT JOIN notifications n
          ON n.id = g.notification_id AND n.created_at = g.notification_created_at
@@ -190,18 +195,36 @@ func (s *Store) persist(ctx context.Context, tx pgx.Tx, id domain.Identity, n do
 		if tag.RowsAffected() == 1 {
 			return s.persistApplied(ctx, tx, id, n, plan, nid, now)
 		}
-		var existing string
-		var visible bool
-		err = tx.QueryRow(ctx, replaySQL, append(identityArgs(id), n.IdemKey)...).Scan(&existing, &visible)
+		r, err := s.replay(ctx, tx, id, n)
 		if errors.Is(err, pgx.ErrNoRows) {
 			continue
 		}
 		if err != nil {
 			return domain.Receipt{}, fmt.Errorf("persist: replay: %w", err)
 		}
-		return domain.Receipt{NotificationID: existing, IdemKey: n.IdemKey, InboxVisible: visible}, nil
+		return r, nil
 	}
 	return domain.Receipt{}, errors.New("persist: the idempotency guard kept changing under the insert")
+}
+
+// replay is the receipt of a key that was already accepted. It is pgx.ErrNoRows when
+// the guard row has gone since the insert that met it.
+func (s *Store) replay(ctx context.Context, tx pgx.Tx, id domain.Identity, n domain.Notification) (domain.Receipt, error) {
+	data, err := jsonObject(n.Data)
+	if err != nil {
+		return domain.Receipt{}, fmt.Errorf("data: %w", err)
+	}
+	payload, err := jsonObject(n.Payload)
+	if err != nil {
+		return domain.Receipt{}, fmt.Errorf("payload: %w", err)
+	}
+	r := domain.Receipt{IdemKey: n.IdemKey}
+	err = tx.QueryRow(ctx, replaySQL, append(identityArgs(id), n.IdemKey, string(n.Topic), n.Title, n.Body, data, payload)...).
+		Scan(&r.NotificationID, &r.InboxVisible, &r.ContentMismatch)
+	if err != nil {
+		return domain.Receipt{}, err
+	}
+	return r, nil
 }
 
 // stmt is one write, named for the error it may fail with.

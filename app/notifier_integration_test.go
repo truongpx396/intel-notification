@@ -56,7 +56,7 @@ func noteFor(id domain.Identity, key string) domain.Notification {
 }
 
 // The entry in Redis is under the frozen notify:applied key (T008), holds the
-// notification's id, and lives for the configured PreCheckTTL, which is under the
+// notification's id and the fingerprint of what it said (D68), and lives for the configured PreCheckTTL, which is under the
 // idempotency window (D18).
 func TestNotifierRemembersUnderTheFrozenKeyInRedis(t *testing.T) {
 	t.Parallel()
@@ -67,8 +67,9 @@ func TestNotifierRemembersUnderTheFrozenKeyInRedis(t *testing.T) {
 	}
 	const key = "notify:applied:aisat:2006f991ca0e66c48051540129023c7fc5c3f7f77455b4f8a3b70bade98c8df1"
 	got, err := e.Redis.Client.Get(t.Context(), key).Result()
-	if err != nil || got != r.NotificationID {
-		t.Fatalf("GET %s = %q, %v, want the notification id %s", key, got, err, r.NotificationID)
+	want := domain.PreCheckEntry(r.NotificationID, domain.ContentFingerprint(noteFor(id, "invoice:42:overdue")))
+	if err != nil || got != want {
+		t.Fatalf("GET %s = %q, %v, want %s", key, got, err, want)
 	}
 	ttl, err := e.Redis.Client.PTTL(t.Context(), key).Result()
 	if want := e.Config.WithDefaults().PreCheckTTL; err != nil || ttl <= want-time.Minute || ttl > want {

@@ -27,9 +27,20 @@ VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb)
 ON CONFLICT (realm, tenant_kind, tenant_id, idem_key) DO NOTHING
 RETURNING id::text`
 
-// existingBroadcastSQL reads the id a replayed key was accepted as.
+// existingBroadcastSQL reads the id a replayed key was accepted as, and whether what
+// arrives now under it asks for something else (D68): another audience, other
+// recipients, in whatever order, or another message. The priority is left out, as it
+// is for a notification.
 const existingBroadcastSQL = `
-SELECT id::text FROM notification_broadcasts
+SELECT id::text,
+       (audience,
+        (SELECT jsonb_agg(r ORDER BY r) FROM jsonb_array_elements(recipients) AS r),
+        request - 'priority')
+       IS DISTINCT FROM
+       ($5::text,
+        (SELECT jsonb_agg(r ORDER BY r) FROM jsonb_array_elements($6::jsonb) AS r),
+        $7::jsonb - 'priority')
+  FROM notification_broadcasts
  WHERE realm = $1 AND tenant_kind = $2 AND tenant_id = $3 AND idem_key = $4`
 
 // leaseBroadcastSQL takes, of the pending broadcasts no live lease holds, the one that has waited
@@ -144,9 +155,10 @@ func (s *Store) CreateBroadcast(ctx context.Context, realm domain.Realm, b domai
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return domain.BroadcastReceipt{}, fmt.Errorf("create broadcast: %w", err)
 		}
-		err = s.pool.QueryRow(ctx, existingBroadcastSQL, key...).Scan(&id)
+		var mismatch bool
+		err = s.pool.QueryRow(ctx, existingBroadcastSQL, append(key, audience, recipients, request)...).Scan(&id, &mismatch)
 		if err == nil {
-			return domain.BroadcastReceipt{BroadcastID: id}, nil
+			return domain.BroadcastReceipt{BroadcastID: id, ContentMismatch: mismatch}, nil
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return domain.BroadcastReceipt{}, fmt.Errorf("create broadcast: replay: %w", err)

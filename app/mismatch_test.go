@@ -47,6 +47,20 @@ func TestAPreCheckHitSaysWhenTheContentIsNotWhatTheKeyWasAcceptedFor(t *testing.
 	}
 }
 
+// An entry that holds an id alone says nothing about what was sent, so nothing is claimed of it.
+func TestAPreCheckEntryWithNoFingerprintClaimsNoMismatch(t *testing.T) {
+	t.Parallel()
+	f := newNoteFx(t)
+	f.pre.hitID = "n-first"
+	r, err := f.build().Notify(t.Context(), f.note("k1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.NotificationID != "n-first" || r.ContentMismatch {
+		t.Errorf("receipt %+v, want a replay of n-first with no mismatch", r)
+	}
+}
+
 func TestAnAppliedNotificationIsRememberedWithItsFingerprint(t *testing.T) {
 	t.Parallel()
 	f := newNoteFx(t)

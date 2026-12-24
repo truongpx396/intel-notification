@@ -16,7 +16,7 @@ Four kinds of entry carry a tag:
 - **measured** comes from running the system rather than reading it: D38, and the amendments marked on
   D19 and D20. Each states what was run and what was not.
 - **built** comes from implementing a stage and finding the specification silent where the code had to
-  choose: D39–D67. Each names the test that holds the choice, so a later reader can tell what was
+  choose: D39–D68. Each names the test that holds the choice, so a later reader can tell what was
   decided from what merely happened.
 
 Every entry that claims a property names the test that asserts it: a schema test (`TEST n` in
@@ -1921,6 +1921,31 @@ idempotency window also lets a replay answer with a notification that has been r
 months, so such a window never kept less than a month anyway.
 
 Held by `TestConfigValidate`.
+
+## D68 — A key used for something else is a replay that says so · *review*
+
+**Decision.** A replay whose content differs from what its key was accepted for is still a replay: nothing is
+written, no error is returned, and `ContentMismatch` is true on the receipt (`content_mismatch` on both wires).
+The engine counts it as `notify.idempotency.mismatch`, labelled by realm. What is compared is what the
+notification says: topic, title, body, data and payload. A broadcast compares the same with its audience or its
+recipients, in any order. The times, the priority and the attributes are left out, because a retry of one event
+may change them. The guard compares against the stored inbox row or broadcast row, so the schema does not change;
+the pre-check, which never reaches the guard, holds a fingerprint of the content beside the id.
+
+**Alternative.** Refuse the call, with a conflict error and `409`, as payment APIs do. NR-002 says a replay
+reports itself as a replay and not as an error, and a producer that composes its copy again on a retry (a count,
+a balance, a relative date) would be refused for an event that had been accepted.
+
+**What goes wrong without it.** A producer with a bug in its key, a constant one at worst, has every later
+notification dropped, and every call answers as a successful retry. Nothing says so, anywhere.
+
+**What it costs.** The producer has to read the flag, or somebody has to watch the counter: nothing is refused.
+A retry that composes its content again is flagged although nothing is wrong. A replay whose inbox row retention
+has removed cannot be compared and reads as the same.
+
+Held by `NotifierContract`, `TestAReplayThatSaysSomethingElseSaysSo`,
+`TestABroadcastReplayThatSaysSomethingElseSaysSo`, `TestAPreCheckHitSaysWhenTheContentIsNotWhatTheKeyWasAcceptedFor`
+and `TestAReusedKeyIsSaidToTheProducerAndScrapedFromMetrics`.
 
 ## Open decisions
 

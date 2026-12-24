@@ -388,9 +388,11 @@ type QuotaLimits interface {
 // every Notify takes the durable path and stays correct. Its keys are the
 // durable guard's key space, hashed, and it can only ever miss.
 type PreCheck interface {
-	Seen(ctx context.Context, key string) (notificationID string, ok bool, err error)
-	// Remember is called after commit only, and never for NotifyTx.
-	Remember(ctx context.Context, key, notificationID string, ttl time.Duration) error
+	// Seen returns the entry Remember stored under key, if it still holds one.
+	Seen(ctx context.Context, key string) (entry string, ok bool, err error)
+	// Remember is called after commit only, and never for NotifyTx. The entry is the
+	// engine's own (domain.PreCheckEntry): what stores it keeps it as it is.
+	Remember(ctx context.Context, key, entry string, ttl time.Duration) error
 	// Forget removes the entries under keys, so a key whose guard row has been erased
 	// no longer answers "replay" for a notification that is gone (D51). A key it does
 	// not hold is not an error, and neither is an empty list. Like Seen and Remember it

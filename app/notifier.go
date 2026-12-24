@@ -26,6 +26,7 @@ type Notifier struct {
 	queue    ports.Queue
 	pre      ports.PreCheck // nil: every Notify takes the durable path
 	waker    ports.Waker    // nil: no dispatcher in this process to wake
+	metrics  ports.Metrics  // nil: nothing is counted
 	audience bool           // whether a Broadcast may name an audience selector, or takes inline recipients only
 }
 
@@ -54,7 +55,7 @@ func NewNotifier(cfg notify.Config, d Deps) (*Notifier, error) {
 	}
 	return &Notifier{
 		cfg: cfg.WithDefaults(), planner: planner, topics: d.Topics, store: d.Store, queue: d.Queue,
-		pre: d.PreCheck, waker: d.Waker, audience: d.Audience != nil,
+		pre: d.PreCheck, waker: d.Waker, metrics: d.Metrics, audience: d.Audience != nil,
 	}, nil
 }
 
@@ -97,9 +98,16 @@ func (n *Notifier) notify(ctx context.Context, tx ports.Tx, nt domain.Notificati
 	id := nt.Identity(n.cfg.Realm)
 	key := domain.PreCheckKey(id, nt.IdemKey)
 
+	// What this call says, for the pre-check to compare with what the key was accepted
+	// for: a hit never reaches the guard, which compares for itself (D68).
+	var fingerprint string
 	if n.pre != nil {
-		if notificationID, hit, err := n.pre.Seen(ctx, key); err == nil && hit {
-			return domain.Receipt{NotificationID: notificationID, IdemKey: nt.IdemKey}, nil
+		fingerprint = domain.ContentFingerprint(nt)
+		if entry, hit, err := n.pre.Seen(ctx, key); err == nil && hit {
+			notificationID, accepted := domain.ParsePreCheckEntry(entry)
+			mismatch := accepted != "" && fingerprint != "" && accepted != fingerprint
+			n.countMismatch(mismatch)
+			return domain.Receipt{NotificationID: notificationID, IdemKey: nt.IdemKey, ContentMismatch: mismatch}, nil
 		}
 	}
 
@@ -112,9 +120,11 @@ func (n *Notifier) notify(ctx context.Context, tx ports.Tx, nt domain.Notificati
 		return domain.Receipt{}, fmt.Errorf("notify: %w", err)
 	}
 
+	n.countMismatch(receipt.ContentMismatch)
+
 	if tx == nil && receipt.Applied {
 		if n.pre != nil {
-			_ = n.pre.Remember(ctx, key, receipt.NotificationID, n.cfg.PreCheckTTL)
+			_ = n.pre.Remember(ctx, key, domain.PreCheckEntry(receipt.NotificationID, fingerprint), n.cfg.PreCheckTTL)
 		}
 		// A dispatcher in this process looks at once instead of at its next poll
 		// (D22). Only for a commit made here: a NotifyTx commits when the host says,
@@ -159,7 +169,16 @@ func (n *Notifier) Broadcast(ctx context.Context, b domain.BroadcastRequest) (do
 	if err != nil {
 		return domain.BroadcastReceipt{}, fmt.Errorf("broadcast: %w", err)
 	}
+	n.countMismatch(receipt.ContentMismatch)
 	return receipt, nil
+}
+
+// countMismatch counts a replay that was not what its key was accepted for (D68). A
+// producer that does not read its receipts is still seen by whoever watches this.
+func (n *Notifier) countMismatch(mismatch bool) {
+	if mismatch && n.metrics != nil {
+		n.metrics.Inc(domain.MetricIdemMismatch, map[string]string{domain.LabelRealm: string(n.cfg.Realm)})
+	}
 }
 
 // Cancel implements ports.Notifier. Pending deliveries stop and an in-flight one is

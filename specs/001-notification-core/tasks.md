@@ -1356,7 +1356,7 @@ construction or by a gate and no task adds a behaviour test for it.
 | Requirement | Proven by | Written (red) in |
 |---|---|---|
 | NR-001 durable record | schema tests; the record exists with every channel disabled | T005 (done), T021 (done), T024 (done) |
-| NR-002 idempotency key and window | `StoreContract` and `NotifierContract` replay cases; `Config.Validate` window floor; `IdemKey` bounds | T009 (done), T014 (done), T020 (done), T022a (done), T024 (done) |
+| NR-002 idempotency key and window | `StoreContract` and `NotifierContract` replay cases; `Config.Validate` window floor; `IdemKey` bounds; a reused key says so (D68: `NotifierContract`, `TestAReplayThatSaysSomethingElseSaysSo`) | T009 (done), T014 (done), T020 (done), T022a (done), T024 (done) |
 | NR-003 one transaction | `StoreContract` failure after each statement; `NotifyTx` rollback | T020 (done), T024 (done) |
 | NR-004 claim, lease, fence; pre-check after commit | the queue's integration suite; `DispatcherContract` crash points; pre-check tests | T016 (done), T023 (done), T022a (done), T024 (done), T033 (done) |
 | NR-005 channel idempotency at its declared level | frozen delivery-key vector; `ChannelContract`; per-channel tests | T008 (done), T025 (done), T026 (done), T027 (done), T029 (done) |

@@ -62,7 +62,7 @@ leaked link disables one preference, not everything), and valid for at least 60 
 
 | Method | Path | Purpose | Notes |
 |---|---|---|---|
-| POST | `/admin/notifications/broadcast` | Announce to an audience | Body `{tenant, audience \| recipients, topic, data, title?, body?, priority?, idem_key}`. Records a durable broadcast and returns `202` with its id; audited (NR-020) |
+| POST | `/admin/notifications/broadcast` | Announce to an audience | Body `{tenant, audience \| recipients, topic, data, title?, body?, priority?, idem_key}`. Records a durable broadcast and returns `202` with `{broadcast_id, applied, content_mismatch}`; a reused `idem_key` with another audience or message is `applied: false, content_mismatch: true`, and nothing is sent (D68); audited (NR-020) |
 | GET | `/admin/notifications/dead-letters` | Inspect dead letters | Filter by tenant, channel, `reason` (`max_attempts \| rejected \| poison`). Correct outcomes (suppressed, no address) are not here — see `/admin/notifications/deliveries` |
 | POST | `/admin/notifications/dead-letters/{id}/replay` | Re-drive one | Enqueues a fresh delivery and records `replayed_at`, once per dead letter |
 | GET | `/admin/notifications/deliveries` | Delivery history | Filter by tenant, channel, outcome, time |

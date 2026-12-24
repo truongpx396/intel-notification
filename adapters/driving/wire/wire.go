@@ -201,13 +201,15 @@ func ReceiptToProto(r domain.Receipt) *notifyv1.Receipt {
 	for _, d := range r.Deliveries {
 		channels = append(channels, string(d.Channel))
 	}
-	return &notifyv1.Receipt{NotificationId: r.NotificationID, Applied: r.Applied, Channels: channels, InboxVisible: r.InboxVisible}
+	return &notifyv1.Receipt{NotificationId: r.NotificationID, Applied: r.Applied, Channels: channels, InboxVisible: r.InboxVisible,
+		ContentMismatch: r.ContentMismatch}
 }
 
 // ReceiptFromProto is the receipt a message carries. The message does not echo the key, so the caller
 // supplies the one it sent.
 func ReceiptFromProto(p *notifyv1.Receipt, idemKey string) domain.Receipt {
-	r := domain.Receipt{NotificationID: p.GetNotificationId(), IdemKey: idemKey, Applied: p.GetApplied(), InboxVisible: p.GetInboxVisible()}
+	r := domain.Receipt{NotificationID: p.GetNotificationId(), IdemKey: idemKey, Applied: p.GetApplied(), InboxVisible: p.GetInboxVisible(),
+		ContentMismatch: p.GetContentMismatch()}
 	for _, ch := range p.GetChannels() {
 		r.Deliveries = append(r.Deliveries, domain.PlannedDelivery{Channel: domain.ChannelKind(ch)})
 	}
@@ -256,11 +258,11 @@ func BroadcastFromProto(p *notifyv1.BroadcastRequest) domain.BroadcastRequest {
 }
 
 func BroadcastReceiptToProto(r domain.BroadcastReceipt) *notifyv1.BroadcastReceipt {
-	return &notifyv1.BroadcastReceipt{BroadcastId: r.BroadcastID, Applied: r.Applied}
+	return &notifyv1.BroadcastReceipt{BroadcastId: r.BroadcastID, Applied: r.Applied, ContentMismatch: r.ContentMismatch}
 }
 
 func BroadcastReceiptFromProto(p *notifyv1.BroadcastReceipt) domain.BroadcastReceipt {
-	return domain.BroadcastReceipt{BroadcastID: p.GetBroadcastId(), Applied: p.GetApplied()}
+	return domain.BroadcastReceipt{BroadcastID: p.GetBroadcastId(), Applied: p.GetApplied(), ContentMismatch: p.GetContentMismatch()}
 }
 
 // RefToProto names one notification by its producer key, for Cancel and Status.

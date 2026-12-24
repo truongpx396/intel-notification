@@ -48,11 +48,31 @@ func TestAReplayThatSaysSomethingElseSaysSo(t *testing.T) {
 	}
 }
 
+// Retention can remove the inbox row while the guard still holds the key. There is then nothing to compare
+// with, and nothing is claimed.
+func TestAReplayWhoseInboxRowIsGoneClaimsNoMismatch(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	id := ident("w1", "u1")
+	first := e.persist(id, notif(id, "k1"), planOf(0, immediate("email")))
+	if _, err := e.db.Admin.Exec(t.Context(), `DELETE FROM notifications`); err != nil {
+		t.Fatal(err)
+	}
+	r, err := e.s.PersistAndEnqueue(t.Context(), nil, id, notif(id, "k1"), planOf(0, immediate("email")))
+	if err != nil {
+		t.Fatalf("PersistAndEnqueue: %v", err)
+	}
+	if r.Applied || r.NotificationID != first.NotificationID || r.ContentMismatch {
+		t.Errorf("receipt %+v, want a replay of %s with no mismatch", r, first.NotificationID)
+	}
+}
+
 func TestABroadcastReplayThatSaysSomethingElseSaysSo(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	first := inline("launch", "u1", "u2")
-	first.Title, first.Data = "Launch", map[string]any{"v": 1.0}
+	// Stored out of order and with a priority, so that what the comparison leaves out is seen to be left out.
+	first := inline("launch", "u2", "u1")
+	first.Title, first.Data, first.Priority = "Launch", map[string]any{"v": 1.0}, domain.PriorityInfo
 	id := e.createBroadcast(first).BroadcastID
 
 	cases := []struct {

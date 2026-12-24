@@ -491,6 +491,7 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, topics *cache.
 		n, err := app.NewNotifier(rcfg, app.Deps{
 			Channels: channels, Topics: topics, Prefs: pg.Prefs, Quotas: quota, QuotaPolicies: pg.Quotas,
 			Audience: audience, Store: pg.Store, Queue: pg.Queue, PreCheck: precheck, Waker: waker, Clock: clock,
+			Metrics: metrics,
 		})
 		if err != nil {
 			return fmt.Errorf("build the Notifier of realm %q: %w", realm, err)

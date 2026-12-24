@@ -246,12 +246,25 @@ Tick per host. This is the originating design's checklist, extended by the revie
 - [ ] **Badge recomputed** — the unread count comes from the store and is bounded
       ([D15](../specs/001-notification-core/design-decisions.md#d15)).
 
+## A replay that says something else
+
+A key names one event. A second call with the same key writes nothing and returns `Applied: false`, which is how
+a retry is safe. If what the call says (topic, title, body, data or payload; for a broadcast also its audience or
+recipients) is not what the key was accepted for, the receipt also has `ContentMismatch: true`
+(`content_mismatch` over gRPC and REST): that notification will not be delivered. It is not an error
+([D68](../specs/001-notification-core/design-decisions.md#d68)).
+
+Treat it as a bug in how the key is built, unless your retries compose their content afresh. Alert on
+`notify_idempotency_mismatch_total` ([operations](operations.md#metrics)), which counts it whether or not a
+producer reads its receipts.
+
 ## Common mistakes
 
 | Mistake | Consequence |
 |---|---|
 | Taking `Recipient` from request content instead of the trusted session | Delivery redirection — an attacker notifies someone else (NR-009) |
 | Omitting `IdemKey`, or deriving it non-deterministically | Duplicates on every retry; NR-002 is forfeited for that notification |
+| Using one `IdemKey` for two events | The second is never delivered; only `ContentMismatch` and its counter say so |
 | Calling `Notify` after your commit with no retry | A crash in between loses the notification. Use `NotifyTx`, or retry from your own outbox |
 | Passing copy in `Title`/`Body` instead of `Data` | No localization, no branding, and template changes never reach the inbox |
 | Returning one address per channel | Only one of a user's devices is ever notified |
