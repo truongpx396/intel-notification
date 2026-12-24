@@ -34,6 +34,11 @@ The token only routes; the payload carries the full identity.
 
 ## Rules
 
+- **A poison message is erasable or is not kept.** Its dead letter is recorded under the tenant and
+  recipient the body names, when it names both, and keeps the body; `Admin.Erase` removes it with the rest
+  ([D35](../design-decisions.md#d35)). One that does not name both keeps only the body's SHA-256 and size. The
+  copy on the dead-letter subject is the bus's, outside erasure: it lasts as long as the stream's
+  `MaxAge` (the service creates `NOTIFY_INGEST` with seven days).
 - **The realm comes from the stream, not the payload.** Each realm's subjects are bound to that realm's
   credentials; the adapter takes the realm from the subject it is configured for and ignores any in the
   body (NR-009).

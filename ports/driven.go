@@ -435,7 +435,8 @@ type SecretResolver interface {
 
 // PoisonSink records a message the bus ingest gave up on, as a dead letter with source "bus" and reason
 // "poison" (NR-035). It is idempotent on the message's key: a message redelivered while it was being parked
-// is recorded once.
+// is recorded once. A message that names a tenant and recipient is recorded under them, with its body, so
+// that an erasure finds it; one that does not name both keeps only its body's hash and size (D35).
 type PoisonSink interface {
 	RecordPoison(ctx context.Context, m domain.PoisonMessage) error
 }

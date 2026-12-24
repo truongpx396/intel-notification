@@ -208,13 +208,15 @@ func (e *BroadcastExpander) expandPage(ctx context.Context, job *domain.Broadcas
 }
 
 // resolve returns the recipients of the page at job's cursor, the cursor of the next, and
-// whether this is the last page. An inline list is paged here, by offset, and its last page
+// whether this is the last page. A broadcast with no audience is its inline list, paged here, by offset, and its last page
 // is the one that reaches the end of the list. An audience is the resolver's, whose empty
 // next cursor is the end. A resolver that hands back the cursor it was given with a page
 // would be asked for that page for ever, so it is a fault.
 func (e *BroadcastExpander) resolve(ctx context.Context, job *domain.BroadcastJob) (recipients []domain.Recipient, next string, done bool, err error) {
 	req := job.Request
-	if len(req.Recipients) > 0 {
+	// By what it names, not by how many are left: an inline list an erasure emptied is still
+	// a list, and it is complete (D35).
+	if req.Audience == "" {
 		offset := 0
 		if job.Cursor != "" {
 			n, err := strconv.Atoi(job.Cursor)

@@ -56,7 +56,9 @@ RETURNING b.id::text, b.realm, b.tenant_kind, b.tenant_id, b.idem_key, b.audienc
 // whose broadcast is done, matches nothing and its page is discarded. The lease is
 // released with the commit, so the next page is for whoever looks first and no one waits
 // for a lease the page no longer needs. The token is compared as text: a malformed one
-// matches nothing, instead of failing the cast.
+// matches nothing, instead of failing the cast. The last page empties an inline list: it
+// names people, and nothing reads it once the broadcast is complete (D35). Emptied, not
+// NULLed, because the row's CHECK says which kind of broadcast it is.
 //
 //	$1-$4 the broadcast's key  $5 the lease token  $6 the next cursor  $7 whether this was the last page
 const advanceBroadcastSQL = `
@@ -64,6 +66,7 @@ UPDATE notification_broadcasts
    SET cursor = $6,
        status = CASE WHEN $7::boolean THEN 'completed' ELSE status END,
        completed_at = CASE WHEN $7::boolean THEN now() ELSE completed_at END,
+       recipients = CASE WHEN $7::boolean AND recipients IS NOT NULL THEN '[]'::jsonb ELSE recipients END,
        lease_token = NULL, lease_expires_at = NULL
  WHERE realm = $1 AND tenant_kind = $2 AND tenant_id = $3 AND idem_key = $4
    AND status = 'pending' AND lease_token::text = $5`

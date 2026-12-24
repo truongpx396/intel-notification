@@ -123,6 +123,19 @@ func (r refusal) Error() string { return r.reason }
 
 func refuse(format string, args ...any) error { return refusal{fmt.Sprintf(format, args...)} }
 
+// named reads who a body is about, however else it is wrong, so that a dead letter can be found by the
+// erasure of that person (D35). It answers only when the body names a tenant and a recipient in full.
+func named(data []byte) (domain.Tenant, domain.Recipient) {
+	var p payload
+	// A field of the wrong type is reported after the rest has been read, and what cannot be read at
+	// all fills nothing, so the error adds nothing to what p holds.
+	_ = json.Unmarshal(data, &p)
+	if p.Tenant.Kind == "" || p.Tenant.ID == "" || p.Recipient.Kind == "" || p.Recipient.ID == "" {
+		return domain.Tenant{}, domain.Recipient{}
+	}
+	return domain.Tenant{Kind: p.Tenant.Kind, ID: p.Tenant.ID}, domain.Recipient{Kind: p.Recipient.Kind, ID: p.Recipient.ID}
+}
+
 // decode turns a body into a notification, or says why it never could be one. The tenant token of the subject
 // is checked against the payload's tenant: the token only routes, and a publisher whose credentials are bound
 // to one tenant's subjects must not be able to name another tenant in the body.
@@ -238,6 +251,7 @@ type dlqMessage struct {
 // message is parked when they are back.
 func (i *Ingest) park(ctx context.Context, msg jetstream.Msg, m domain.PoisonMessage, reason string) {
 	m.Reason = reason
+	m.Tenant, m.Recipient = named(m.Body)
 	ctx = context.WithoutCancel(ctx)
 	if err := i.sink.RecordPoison(ctx, m); err != nil {
 		i.onError(fmt.Errorf("natsingest: could not record the poison message %s (%s): %w", m.Key, reason, err))

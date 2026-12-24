@@ -134,8 +134,10 @@ complaint, suppresses an address for ever; a bounce that says less is a cooldown
 
 ## Personal data
 
-- **Erasure.** `Maintenance.Erase` removes a recipient from every table in one transaction and
-  records the erasure by hash ([D35](../specs/001-notification-core/design-decisions.md#d35)).
+- **Erasure.** `Maintenance.Erase` removes a recipient from every table in one transaction, the inline
+  lists of pending broadcasts and the poison recorded under them included, and records the erasure by hash
+  ([D35](../specs/001-notification-core/design-decisions.md#d35)). What it does not reach is the bus: the copy
+  of a poison message on the dead-letter subject stays for the stream's `MaxAge`, seven days.
 - **Suppressions** store the hash of the normalized address, never the address, and survive erasure — so
   honoring an erasure request never resumes mailing someone who complained. A hash is minimization, not
   anonymity: it is retained on the legitimate basis of honoring the objection.

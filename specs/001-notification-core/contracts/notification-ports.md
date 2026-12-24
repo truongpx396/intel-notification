@@ -537,6 +537,8 @@ type Inbox interface {
 
 // Admin is the operator and management surface.
 type Admin interface {
+	// Erase removes the recipient from every table that holds them, the inline lists of their tenant's
+	// broadcasts and the bus poison recorded under them included; the count per table is the reply (D35).
 	Erase(ctx context.Context, id Identity) (map[string]int, error)               // D35
 	ReplayDeadLetter(ctx context.Context, realm Realm, deadLetterID string) error // idempotent
 	SetTenantPreference(ctx context.Context, realm Realm, p TenantPreference) error
@@ -689,7 +691,9 @@ type Store interface {
 	// lease token is not the broadcast's or the broadcast is not pending. It refuses the whole page
 	// when an item is not keyed by BroadcastMemberKey(job.Request.IdemKey, its recipient), when an
 	// item is not for the broadcast's tenant, and when the page is not the last and nextCursor is
-	// empty, because an empty cursor is where a broadcast starts.
+	// empty, because an empty cursor is where a broadcast starts. An inline list is emptied by the commit
+	// of its last page, and an erasure that rewrites one takes its lease, so a page read from the list
+	// as it was commits nothing (D35).
 	CreateBroadcast(ctx context.Context, realm Realm, b BroadcastRequest) (BroadcastReceipt, error)
 	LeaseBroadcast(ctx context.Context, lease time.Duration) (*BroadcastJob, error)
 	CommitBroadcastPage(ctx context.Context, job BroadcastJob, page []PageItem, nextCursor string, done bool) error

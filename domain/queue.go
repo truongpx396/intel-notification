@@ -144,7 +144,8 @@ type DigestMember struct {
 
 // PoisonMessage is a message the bus ingest could not turn into a notification and will not try again: it
 // is parked as a dead letter with source "bus" and reason "poison" (NR-035, bus-subjects.md). It holds what
-// arrived, so an operator can read it and the producer can resend it.
+// arrived, so an operator can read it and the producer can resend it, when it says who it is about; an
+// erasure of that person removes it (D35).
 type PoisonMessage struct {
 	Realm Realm
 	// Key identifies the message so that recording it twice, as a redelivered one is, records it once: the

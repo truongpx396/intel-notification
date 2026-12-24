@@ -189,7 +189,9 @@ it before every delivery. Keyed by hash so it can outlive the recipient's erasur
 
 Only `max_attempts`, `rejected` and bus `poison` ([D8](design-decisions.md#d8)). Carries identity (for
 filtering and erasure), the queue row as `payload` — never rendered content — the reason, attempts, last
-error, and `replayed_at`. Partitioned, retained for `DeadLetterRetention`.
+error, and `replayed_at`. A bus poison carries the identity its body names and the body, or, when the body
+does not name both, only its hash and size ([D35](design-decisions.md#d35)). Partitioned, retained for
+`DeadLetterRetention`.
 
 ### `digest_buffer` — coalescing windows
 

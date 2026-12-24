@@ -137,10 +137,31 @@ func (s *Store) ExpireDigests(ctx context.Context, olderThan time.Time, batch in
 	return n, nil
 }
 
+// forgetBroadcastRecipientSQL removes one recipient from every inline list of their tenant
+// (D35). The expander pages a list by offset, its cursor, so the cursor moves back by what
+// was removed before it, and the lease is taken away: a page in flight was read from the list
+// as it was, and the commit that would write it now matches nothing.
+//
+//	$1-$3 realm and tenant  $4-$5 the recipient's kind and id
+const forgetBroadcastRecipientSQL = `
+UPDATE notification_broadcasts b
+   SET recipients = (SELECT coalesce(jsonb_agg(e.r ORDER BY e.n), '[]'::jsonb)
+                       FROM jsonb_array_elements(b.recipients) WITH ORDINALITY AS e(r, n)
+                      WHERE NOT (e.r ->> 'kind' = $4 AND e.r ->> 'id' = $5)),
+       cursor = CASE WHEN b.cursor = '' THEN ''
+                     ELSE (b.cursor::int - (SELECT count(*)
+                                              FROM jsonb_array_elements(b.recipients) WITH ORDINALITY AS e(r, n)
+                                             WHERE e.n <= b.cursor::int
+                                               AND e.r ->> 'kind' = $4 AND e.r ->> 'id' = $5))::text END,
+       lease_token = NULL, lease_expires_at = NULL
+ WHERE b.realm = $1 AND b.tenant_kind = $2 AND b.tenant_id = $3
+   AND b.recipients @> jsonb_build_array(jsonb_build_object('kind', $4::text, 'id', $5::text))`
+
 // erasedTables is every table that holds a recipient's personal data. The
 // schema suite (verify-schema TEST 5) fails when a table carrying recipient_id
 // is added without being classified, and the erasure test checks each of these.
-// channel_suppressions is deliberately absent (D35).
+// channel_suppressions is deliberately absent (D35), and notification_broadcasts is
+// rewritten rather than deleted from: its row is a tenant's broadcast to many.
 var erasedTables = []string{
 	"notifications", "notify_idem", "notification_outbox", "notification_deliveries",
 	"dead_letters", "digest_buffer", "notification_preferences", "notification_schedules",
@@ -150,11 +171,18 @@ var erasedTables = []string{
 // Erase implements ports.Maintenance. It runs under the recipient's own scope,
 // so row-level security applies to the erasure too.
 func (s *Store) Erase(ctx context.Context, id domain.Identity) (map[string]int, error) {
-	counts := make(map[string]int, len(erasedTables))
+	counts := make(map[string]int, len(erasedTables)+1)
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if err := setScope(ctx, tx, id); err != nil {
 			return err
 		}
+		// First, because it locks the broadcasts it rewrites: a page that was committing is
+		// done before the deletes below, which then see what it wrote.
+		tag, err := tx.Exec(ctx, forgetBroadcastRecipientSQL, identityArgs(id)...)
+		if err != nil {
+			return fmt.Errorf("notification_broadcasts: %w", err)
+		}
+		counts["notification_broadcasts"] = int(tag.RowsAffected())
 		for _, table := range erasedTables {
 			tag, err := tx.Exec(ctx, "DELETE FROM "+table+
 				" WHERE realm = $1 AND tenant_kind = $2 AND tenant_id = $3"+

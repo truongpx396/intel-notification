@@ -799,8 +799,17 @@ of the identity. `channel_suppressions` is keyed by `address_hash`, never the ad
 holds only hashed keys, and the pre-check's entries for the recipient's keys are forgotten with the rest
 ([D51](#d51)).
 
+**Copies of an identity outside those tables.** An inline broadcast list names its recipients in one
+`jsonb` column. Erasing one rewrites the lists of their tenant without them, moves a list's cursor back by
+what was removed before it, so that no one is skipped, and takes the broadcast's lease, so that a page read
+from the old list commits nothing; a completed broadcast keeps no list at all. A bus message the ingest gave
+up on names a person in its body, so it is recorded under them and erased with them; one that does not name both
+is kept only as a hash and a size. The copy published to the dead-letter subject is the bus's and expires
+with the stream's `MaxAge`.
+
 **Alternative.** The first version had no erasure path, kept dead-letter payloads with content, and
-stored suppressed addresses in plaintext indefinitely.
+stored suppressed addresses in plaintext indefinitely. Excluding broadcast lists and poison from erasure
+and waiting for them to expire was rejected: a broadcast that never completes never expires.
 
 **What goes wrong without it.** A GDPR erasure request had no answer short of hand-written SQL across ten
 tables, some partitioned. Deleting a person who complained would also delete their suppression and
@@ -809,7 +818,10 @@ is retained on the legitimate basis of honoring the objection.
 
 Verified: `TestErase` — no table that can hold a recipient, read from the catalog rather than from
 the code's own list, keeps a row of u9; u1 is untouched; the suppression survives; the erasure is
-recorded by hash. TEST 11 — suppressions and erasure records hold hashes, not identities.
+recorded by hash. `TestEraseRemovesTheRecipientFromBroadcastLists`, `TestACompletedBroadcastKeepsNoRecipients`,
+`TestEraseRemovesPoisonThatNamesTheRecipient`, `TestPoisonIsRecordedUnderWhoTheBodyNames` and
+`TestPoisonIsParkedOnceAsABusDeadLetter` — the copies outside those tables. TEST 11 — suppressions and
+erasure records hold hashes, not identities.
 
 ## D36 — The capacity envelope is stated, and so is the next step · *review*
 
