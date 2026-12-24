@@ -156,4 +156,8 @@ type PoisonMessage struct {
 	Attempts int
 	// Reason says why, for the operator: which rule the message broke.
 	Reason string
+	// Tenant and Recipient are who the body names, set only when it names both in full.
+	// They are what lets an erasure find the dead letter (D35).
+	Tenant    Tenant
+	Recipient Recipient
 }

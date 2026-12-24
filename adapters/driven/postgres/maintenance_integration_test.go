@@ -4,6 +4,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"math/rand/v2"
@@ -1068,5 +1069,119 @@ VALUES (gen_random_uuid(), 'aisat', 'workspace', 'w1', 'user', 'u1', 't', 'email
 	want := map[domain.Shard]int64{1: 1, 4: 2}
 	if !maps.Equal(depth, want) {
 		t.Fatalf("QueueDepth = %v, want %v", depth, want)
+	}
+}
+
+// D35. An inline broadcast list names every one of its recipients, and erasure removes the
+// one it is asked about from it. The expander pages that list by offset, so the offset is
+// moved back by what was removed before it, and a page in flight loses its lease: it was
+// read from the list as it was.
+func TestEraseRemovesTheRecipientFromBroadcastLists(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	ctx := t.Context()
+	rec := func(id string) domain.Recipient { return domain.Recipient{Kind: "user", ID: id} }
+	list := []domain.Recipient{rec("u1"), rec("u9"), rec("u2"), rec("u3"), rec("u4")}
+	for _, b := range []struct{ tenant, key string }{{"w1", "live"}, {"w2", "other-tenant"}} {
+		if _, err := e.s.CreateBroadcast(ctx, "aisat", domain.BroadcastRequest{
+			Tenant: domain.Tenant{Kind: "workspace", ID: b.tenant}, Recipients: list, Topic: "t", IdemKey: b.key,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// One page of w1's broadcast is in flight, having started at offset 2 of the list.
+	if _, err := e.db.Admin.Exec(ctx, `UPDATE notification_broadcasts SET cursor = '2' WHERE idem_key = 'live'`); err != nil {
+		t.Fatal(err)
+	}
+	job, err := e.s.LeaseBroadcast(ctx, time.Hour)
+	if err != nil || job == nil || job.Request.IdemKey != "live" {
+		t.Fatalf("LeaseBroadcast = %+v, %v", job, err)
+	}
+
+	counts, err := e.s.Erase(ctx, ident("w1", "u9"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts["notification_broadcasts"] != 1 {
+		t.Errorf("erasure reported %d broadcasts rewritten, want 1", counts["notification_broadcasts"])
+	}
+	var ids, cursor, otherTenant string
+	read := `SELECT string_agg(r ->> 'id', ',' ORDER BY n), b.cursor FROM notification_broadcasts b,
+                    jsonb_array_elements(b.recipients) WITH ORDINALITY x(r, n)
+              WHERE b.idem_key = $1 GROUP BY b.cursor`
+	if err := e.db.Admin.QueryRow(ctx, read, "live").Scan(&ids, &cursor); err != nil {
+		t.Fatal(err)
+	}
+	if ids != "u1,u2,u3,u4" {
+		t.Errorf("recipients = %q, want u9 gone and the order kept", ids)
+	}
+	if cursor != "1" {
+		t.Errorf("cursor = %q, want 1: the offset of u2, where the page in flight began", cursor)
+	}
+	if err := e.db.Admin.QueryRow(ctx, read, "other-tenant").Scan(&otherTenant, &cursor); err != nil {
+		t.Fatal(err)
+	}
+	if otherTenant != "u1,u9,u2,u3,u4" {
+		t.Errorf("the other tenant's list = %q: erasing w1's u9 reached into w2", otherTenant)
+	}
+	if err := e.s.CommitBroadcastPage(ctx, *job, nil, "4", false); !errors.Is(err, domain.ErrBroadcastLeaseLost) {
+		t.Errorf("committing the page that was in flight = %v, want ErrBroadcastLeaseLost: it was read from the list that named u9", err)
+	}
+}
+
+// D35. A broadcast that is complete has no further use for its list, so it is not kept until
+// the row expires.
+func TestACompletedBroadcastKeepsNoRecipients(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	ctx := t.Context()
+	if _, err := e.s.CreateBroadcast(ctx, "aisat", domain.BroadcastRequest{
+		Tenant: domain.Tenant{Kind: "workspace", ID: "w1"}, Topic: "t", IdemKey: "done",
+		Recipients: []domain.Recipient{{Kind: "user", ID: "u1"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := e.s.LeaseBroadcast(ctx, time.Hour)
+	if err != nil || job == nil {
+		t.Fatalf("LeaseBroadcast = %+v, %v", job, err)
+	}
+	if err := e.s.CommitBroadcastPage(ctx, *job, nil, "1", true); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.count(`SELECT jsonb_array_length(recipients) FROM notification_broadcasts WHERE idem_key = 'done'`); n != 0 {
+		t.Errorf("%d recipients kept on a completed broadcast, want none", n)
+	}
+}
+
+// D35. A message the bus gave up on names a person in its body. When the body can be read
+// that far, the dead letter carries them, and erasure removes it.
+func TestEraseRemovesPoisonThatNamesTheRecipient(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	ctx := t.Context()
+	poison := func(key, recipient string) domain.PoisonMessage {
+		return domain.PoisonMessage{
+			Realm: "aisat", Key: key, Subject: "notify.ingest.aisat.0123456789abcdef", Reason: "idem_key is required", Attempts: 1,
+			Body:   []byte(`{"tenant":{"kind":"workspace","id":"w1"},"recipient":{"kind":"user","id":"` + recipient + `"}}`),
+			Tenant: domain.Tenant{Kind: "workspace", ID: "w1"}, Recipient: domain.Recipient{Kind: "user", ID: recipient},
+		}
+	}
+	for _, m := range []domain.PoisonMessage{poison("NOTIFY:1", "u9"), poison("NOTIFY:2", "u1")} {
+		if err := e.s.RecordPoison(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	counts, err := e.s.Erase(ctx, ident("w1", "u9"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts["dead_letters"] != 1 {
+		t.Errorf("erasure reported %d dead letters, want 1", counts["dead_letters"])
+	}
+	if n := e.count(`SELECT count(*) FROM dead_letters WHERE payload::text LIKE '%u9%' OR recipient_id = 'u9'`); n != 0 {
+		t.Errorf("%d dead letters still name u9", n)
+	}
+	if n := e.count(`SELECT count(*) FROM dead_letters WHERE recipient_id = 'u1'`); n != 1 {
+		t.Errorf("%d dead letters of u1, want the 1 it was not asked to erase", n)
 	}
 }
