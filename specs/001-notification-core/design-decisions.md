@@ -369,6 +369,13 @@ re-reading under RLS means that even a misrouted or forged nudge yields zero row
 inherits the data layer's isolation instead of needing its own. The braces are a Redis Cluster hash
 tag, so sharded pub/sub (`SPUBLISH`) keeps one recipient's stream on one slot.
 
+The subscriptions of a process share a connection to each server, one `SSUBSCRIBE` for each identity however many
+of its clients are connected, so a subscriber's isolation is the key's and not the connection's: a message is
+handed to the subscribers of the channel it names and to no other. The connection is one so that a few thousand
+open tabs, or one session opening streams in a loop, cannot take every connection Redis has, and with it the
+pre-check, the quota counter and everyone else's nudges. For the same reason a surface bounds the streams it
+holds, for one recipient and in all.
+
 Verified: `StreamIsolationContract` ([notification-ports.md](contracts/notification-ports.md#contract-tests)).
 
 ## D17 — The worker runs under row-level security, and can · *review*

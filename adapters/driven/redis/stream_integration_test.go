@@ -6,8 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -405,8 +407,25 @@ func TestADroppedConnectionIsSubscribedAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = sub.Close() })
-	if n, err := db.Client.ClientKillByFilter(t.Context(), "TYPE", "pubsub").Result(); err != nil || n == 0 {
-		t.Fatalf("killing the subscriber connection = %d, %v", n, err)
+	// Only this test's connection: the server is shared, and killing every subscriber would kill the
+	// others' too.
+	list, err := db.Client.ClientList(t.Context()).Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	killed := 0
+	for _, line := range strings.Split(list, "\n") {
+		if strings.Contains(line, "name="+opts.ClientName+" ") && strings.Contains(line, " ssub=1 ") {
+			cid, _, _ := strings.Cut(strings.TrimPrefix(line, "id="), " ")
+			n, err := db.Client.ClientKillByFilter(t.Context(), "ID", cid).Result()
+			if err != nil {
+				t.Fatal(err)
+			}
+			killed += int(n)
+		}
+	}
+	if killed != 1 {
+		t.Fatalf("killed %d subscriber connections, want the one", killed)
 	}
 	deadline := time.After(wait)
 	for {
@@ -440,4 +459,151 @@ func nudge(t *testing.T, sub ports.Subscription) string {
 		t.Fatal("no nudge")
 		return ""
 	}
+}
+
+// In a cluster a connection is per server, found by the key's slot, and holds shard channels of
+// different slots. The contract is the single server's; a lost connection ends its streams instead,
+// because the slot may have moved and a client that reconnects is routed anew.
+func TestTheStreamOverACluster(t *testing.T) {
+	t.Parallel()
+	cc := redistest.Cluster(t, "cluster-stream")
+	newStream := func(t *testing.T) notifytest.LiveStream {
+		t.Helper()
+		s := redis.NewStream(cc)
+		t.Cleanup(func() { _ = s.Close() })
+		return s
+	}
+	t.Run("contract", func(t *testing.T) {
+		t.Parallel()
+		notifytest.StreamContract(t, newStream)
+	})
+	t.Run("one connection, and it ends its streams when it is lost", func(t *testing.T) {
+		t.Parallel()
+		name := "cluster-hub"
+		own := redistest.Cluster(t, name)
+		s := redis.NewStream(own)
+		t.Cleanup(func() { _ = s.Close() })
+		var subs []ports.Subscription
+		for _, user := range []string{"u1", "u2", "u3"} { // three slots
+			sub, err := s.Subscribe(t.Context(), identity("cluster", "w1", user))
+			if err != nil {
+				t.Fatal(err)
+			}
+			subs = append(subs, sub)
+		}
+		node, err := own.MasterForKey(t.Context(), "any")
+		if err != nil {
+			t.Fatal(err)
+		}
+		list, err := node.ClientList(t.Context()).Result()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, line := range strings.Split(list, "\n") {
+			if strings.Contains(line, "name="+name+" ") && strings.Contains(line, " ssub=3 ") {
+				id, _, _ := strings.Cut(strings.TrimPrefix(line, "id="), " ")
+				ids = append(ids, id)
+			}
+		}
+		if len(ids) != 1 {
+			t.Fatalf("%d connections hold the three streams, want 1:\n%s", len(ids), list)
+		}
+		if err := s.Publish(t.Context(), identity("cluster", "w1", "u2"), "n-1"); err != nil {
+			t.Fatal(err)
+		}
+		if got := nudge(t, subs[1]); got != "n-1" {
+			t.Errorf("u2 heard %q, want n-1", got)
+		}
+		if _, err := node.ClientKillByFilter(t.Context(), "ID", ids[0]).Result(); err != nil {
+			t.Fatal(err)
+		}
+		for _, sub := range subs {
+			select {
+			case got, open := <-sub.IDs():
+				if open {
+					t.Fatalf("heard %q on a lost connection", got)
+				}
+			case <-time.After(wait):
+				t.Fatal("a stream stayed open over a lost connection")
+			}
+		}
+		// The next subscription is on a new connection.
+		sub, err := s.Subscribe(t.Context(), identity("cluster", "w1", "u1"))
+		if err != nil {
+			t.Fatalf("Subscribe after the loss: %v", err)
+		}
+		t.Cleanup(func() { _ = sub.Close() })
+		if err := s.Publish(t.Context(), identity("cluster", "w1", "u1"), "n-2"); err != nil {
+			t.Fatal(err)
+		}
+		if got := nudge(t, sub); got != "n-2" {
+			t.Errorf("heard %q, want n-2", got)
+		}
+	})
+}
+
+// Close does not return until the server has said it dropped the subscription: the replies are held
+// back here, so an unsubscribe that only wrote its command would return at once.
+func TestCloseWaitsForTheServerToDropTheSubscription(t *testing.T) {
+	t.Parallel()
+	db := redistest.New(t)
+	gate := &replyGate{}
+	opts := *db.Client.Options()
+	dial := (&net.Dialer{}).DialContext
+	opts.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return gatedConn{Conn: conn, gate: gate}, nil
+	}
+	rdb := goredis.NewClient(&opts)
+	t.Cleanup(func() { _ = rdb.Close() })
+	s := redis.NewStream(rdb)
+	t.Cleanup(func() { _ = s.Close() })
+	sub, err := s.Subscribe(t.Context(), identity(ownRealm(t, db.Client), "w1", "u1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	open := gate.hold()
+	closed := make(chan error, 1)
+	go func() { closed <- sub.Close() }()
+	select {
+	case <-closed:
+		t.Fatal("Close returned before the server answered")
+	case <-time.After(200 * time.Millisecond):
+	}
+	open()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close = %v, want nil", err)
+		}
+	case <-time.After(wait):
+		t.Fatal("Close did not return once the server answered")
+	}
+}
+
+// replyGate holds back what a server sends, while it is shut.
+type replyGate struct{ shut atomic.Pointer[chan struct{}] }
+
+func (g *replyGate) hold() (open func()) {
+	ch := make(chan struct{})
+	g.shut.Store(&ch)
+	return func() { close(ch) }
+}
+
+type gatedConn struct {
+	net.Conn
+	gate *replyGate
+}
+
+func (c gatedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if ch := c.gate.shut.Load(); ch != nil {
+		<-*ch
+	}
+	return n, err
 }

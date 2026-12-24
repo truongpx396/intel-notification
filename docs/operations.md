@@ -291,6 +291,13 @@ ttl (`PreCheckTTL`, 24 h by default); they are hashes, so nothing in them names 
 
 ## Capacity notes
 
+- **Live streams** share one Redis connection for each server in each replica, whatever their number, and one
+  subscription for each recipient connected to it, so Redis' `maxclients` is not what bounds them. A replica
+  holds at most `NOTIFY_MAX_STREAMS` (10,000) and `NOTIFY_MAX_STREAMS_PER_RECIPIENT` (5); each still costs a
+  client connection, a goroutine and its nudge buffer, so keep the limit below the process's file descriptors and
+  give a proxy in front the same room. A stream whose client reads too slowly loses nudges rather than holding
+  up the others, and is made whole by the count its next connect sends. A lost Redis connection is made again
+  with every subscription (in a cluster the streams end instead, and their clients reconnect).
 - The pre-check in Redis is an optimization. If Redis is empty, every `Notify` takes the durable path and
   **stays correct**. If Redis is down, the live stream falls back to reconnect-time counts and quotas
   fail open. Neither loses a notification. Redis forgetting its quota counters gives every tenant its whole

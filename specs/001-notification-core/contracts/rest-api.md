@@ -30,7 +30,7 @@ token.
 | POST | `/notifications/{id}/read` | Mark one read | Idempotent. **404**, not 403, for a notification the caller does not own — a 403 confirms the id exists |
 | POST | `/notifications/read-all` | Mark all read | Idempotent |
 | POST | `/notifications/{id}/archive` | Archive one | Body `{archived: bool}`; idempotent; archived items leave the default list and the badge |
-| GET | `/notifications/stream` | Live push | Server-sent events. On every (re)connect the server sends the authoritative bounded count **first**, as `event: count` with `{count, capped}`. Then, per nudge, it loads the item **under the caller's scope** and sends `event: notification` with `{item, unread}`; a nudge that loads nothing sends nothing, and one notification is sent once per connection however often it is nudged ([D16](../design-decisions.md#d16)). `EventSource` cannot set a header, so on this route **only** the token may travel as `?token=`; a header, when there is one, wins. An idle stream sends a comment every 25 seconds |
+| GET | `/notifications/stream` | Live push | Server-sent events. On every (re)connect the server sends the authoritative bounded count **first**, as `event: count` with `{count, capped}`. Then, per nudge, it loads the item **under the caller's scope** and sends `event: notification` with `{item, unread}`; a nudge that loads nothing sends nothing, and one notification is sent once per connection however often it is nudged ([D16](../design-decisions.md#d16)). `EventSource` cannot set a header, so on this route **only** the token may travel as `?token=`; a header, when there is one, wins. An idle stream sends a comment every 25 seconds. A replica holds a bounded number of streams, and of one recipient's (10,000 and 5 by default), so one session cannot take every connection: past those the answer is `429` or `503` with `Retry-After`. A browser's `EventSource` does not retry after a status that is not `200`, so a client that opens one stream for each tab handles it |
 
 ## Preferences and schedule
 
@@ -101,6 +101,7 @@ token's, and a body that names one is refused.
 | Invalid or expired unsubscribe token | `410` | A page explaining the link expired, with a route to preferences |
 | A query parameter or body that is not what the route takes: a `limit` that is not a number, an unknown `state`, a locale that is not a language tag, a malformed cursor, an unknown body field such as a `recipient`, a missing `enabled` | `400` | Says what is wrong. A body that names a recipient, a tenant or a realm is refused, never read as the session's |
 | Unverified webhook signature | `401` | Empty body; the payload is not parsed |
+| A live stream past the recipient's limit, or past the replica's | `429`, `503` | With `Retry-After`. Nothing is subscribed |
 | A fault of the engine's, or a panic in a handler | `500` | `{"error":"internal error"}`: never what failed |
 | The request's deadline passed, or its caller left | `503` | Empty. Not reported as a fault |
 

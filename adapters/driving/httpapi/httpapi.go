@@ -86,8 +86,20 @@ func WithMetrics(m ports.Metrics) Option { return func(s *server) { s.metrics = 
 // probe is logged at debug.
 func WithAccessLog(log *slog.Logger) Option { return func(s *server) { s.accessLog = log } }
 
-// WithStreamLimits is a stub.
-func WithStreamLimits(int, int) Option { return func(*server) {} }
+// WithStreamLimits bounds the live streams this process holds at once, in all and for one recipient: a
+// stream keeps a connection for as long as its client likes. Past a recipient's own the answer is 429, and
+// past the process's 503, both with Retry-After. A limit that is not positive keeps its default, 10,000 in
+// all and 5 for a recipient.
+func WithStreamLimits(total, perRecipient int) Option {
+	return func(s *server) {
+		if total > 0 {
+			s.limits.total = total
+		}
+		if perRecipient > 0 {
+			s.limits.perRecipient = perRecipient
+		}
+	}
+}
 
 // WithStreamsUntil ends every live stream once ctx ends, so a server shutting down is not held open by them;
 // a client reconnects, to another replica. Nothing else is cancelled: ordinary requests finish.
@@ -105,6 +117,7 @@ type server struct {
 	accessLog *slog.Logger    // nil: nothing is logged
 	metrics   ports.Metrics   // nil: nothing is counted
 	streams   <-chan struct{} // closed when live streams are to end; nil: never
+	limits    streamLimits
 }
 
 const (
@@ -113,6 +126,12 @@ const (
 	readyTimeout    = 3 * time.Second
 	defaultBeat     = 25 * time.Second
 	defaultPrefsURL = "/"
+)
+
+// The live streams a process holds at once unless WithStreamLimits says otherwise.
+const (
+	DefaultMaxStreams             = 10_000
+	DefaultMaxStreamsPerRecipient = 5
 )
 
 // New returns the surface. It names every dependency it needs and is not given.
@@ -135,7 +154,8 @@ func New(d Deps, opts ...Option) (http.Handler, error) {
 	if len(missing) > 0 {
 		return nil, fmt.Errorf("httpapi: needs Deps.%v", missing)
 	}
-	s := &server{d: d, onError: func(error) {}, prefsURL: defaultPrefsURL, heartbeat: defaultBeat}
+	s := &server{d: d, onError: func(error) {}, prefsURL: defaultPrefsURL, heartbeat: defaultBeat,
+		limits: streamLimits{total: DefaultMaxStreams, perRecipient: DefaultMaxStreamsPerRecipient}}
 	for _, o := range opts {
 		o(s)
 	}

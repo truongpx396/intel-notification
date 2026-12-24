@@ -259,3 +259,34 @@ func TestTheShutdownGraceDefaultsToTheLease(t *testing.T) {
 		})
 	}
 }
+
+// R-09: the live streams a process holds are bounded, in all and for one recipient.
+func TestTheStreamLimitsAreConfigurable(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		set              map[string]string
+		total, perPerson int
+		refused          string
+	}{
+		"unset is the default":                 {nil, 10_000, 5, ""},
+		"set":                                  {map[string]string{"NOTIFY_MAX_STREAMS": "50", "NOTIFY_MAX_STREAMS_PER_RECIPIENT": "2"}, 50, 2, ""},
+		"no streams at all is not a limit":     {map[string]string{"NOTIFY_MAX_STREAMS": "0"}, 0, 0, "NOTIFY_MAX_STREAMS"},
+		"a recipient's limit must be positive": {map[string]string{"NOTIFY_MAX_STREAMS_PER_RECIPIENT": "-1"}, 0, 0, "NOTIFY_MAX_STREAMS_PER_RECIPIENT"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			kv := good()
+			maps.Copy(kv, tc.set)
+			c, err := LoadConfig(env(kv))
+			if tc.refused != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.refused+":") {
+					t.Fatalf("err = %v, want %s refused", err, tc.refused)
+				}
+				return
+			}
+			if err != nil || c.MaxStreams != tc.total || c.MaxStreamsPerRecipient != tc.perPerson {
+				t.Fatalf("limits = %d, %d, %v, want %d, %d", c.MaxStreams, c.MaxStreamsPerRecipient, err, tc.total, tc.perPerson)
+			}
+		})
+	}
+}

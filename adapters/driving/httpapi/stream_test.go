@@ -414,5 +414,6 @@ func TestStreamsAreCappedPerRecipientAndPerProcess(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("alice's stream after one left = %d, want its place back", status)
 		}
+		<-time.After(20 * time.Millisecond) // the handler gives the place back just after it closes
 	}
 }

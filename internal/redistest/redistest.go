@@ -21,8 +21,10 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/testcontainers/testcontainers-go"
@@ -120,4 +122,53 @@ func New(tb testing.TB) *DB {
 		_ = client.Close()
 	})
 	return &DB{Client: client, Index: idx}
+}
+
+// Cluster returns a client of a Redis Cluster of one node that owns every slot, in a container of its
+// own, and closes both when tb ends. It is how a path that routes by slot is exercised. The client is
+// told where the slots are rather than asking: the node knows only its address inside the container.
+func Cluster(tb testing.TB, clientName string) *goredis.ClusterClient {
+	tb.Helper()
+	ctx := tb.Context()
+	ctr, err := tcredis.Run(ctx, Image,
+		testcontainers.WithCmd("redis-server", "--cluster-enabled", "yes", "--save", "", "--appendonly", "no"))
+	tb.Cleanup(func() {
+		if ctr != nil {
+			_ = testcontainers.TerminateContainer(ctr)
+		}
+	})
+	if err != nil {
+		tb.Fatalf("redistest: start a cluster node: %v", err)
+	}
+	uri, err := ctr.ConnectionString(ctx)
+	if err != nil {
+		tb.Fatalf("redistest: %v", err)
+	}
+	opts, err := goredis.ParseURL(uri)
+	if err != nil {
+		tb.Fatalf("redistest: %v", err)
+	}
+	node := goredis.NewClient(opts)
+	defer func() { _ = node.Close() }()
+	if err := node.ClusterAddSlotsRange(ctx, 0, 16383).Err(); err != nil {
+		tb.Fatalf("redistest: give the node its slots: %v", err)
+	}
+	for deadline := time.Now().Add(30 * time.Second); ; {
+		info, err := node.ClusterInfo(ctx).Result()
+		if err == nil && strings.Contains(info, "cluster_state:ok") {
+			break
+		}
+		if time.Now().After(deadline) {
+			tb.Fatalf("redistest: the cluster did not come up: %v %s", err, info)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	client := goredis.NewClusterClient(&goredis.ClusterOptions{
+		ClientName: clientName,
+		ClusterSlots: func(context.Context) ([]goredis.ClusterSlot, error) {
+			return []goredis.ClusterSlot{{Start: 0, End: 16383, Nodes: []goredis.ClusterNode{{Addr: opts.Addr}}}}, nil
+		},
+	})
+	tb.Cleanup(func() { _ = client.Close() })
+	return client
 }

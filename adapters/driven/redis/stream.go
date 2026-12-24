@@ -28,6 +28,10 @@ import (
 // that wraps domain.ErrPermanent no retry will fix, and any other is transient.
 type Stream struct {
 	rdb goredis.UniversalClient
+
+	mu     sync.Mutex
+	hubs   map[*goredis.Client]*hub // one per server: its connection, shared by the streams it serves
+	closed bool
 }
 
 var (
@@ -36,11 +40,11 @@ var (
 )
 
 // NewStream returns a stream over rdb. A cluster client routes by the key's slot;
-// a single node needs Redis 7.0 for sharded pub/sub.
-func NewStream(rdb goredis.UniversalClient) *Stream { return &Stream{rdb: rdb} }
-
-// Close is a stub.
-func (s *Stream) Close() error { return nil }
+// a single node needs Redis 7.0 for sharded pub/sub. Close it to release the
+// connections its subscriptions share.
+func NewStream(rdb goredis.UniversalClient) *Stream {
+	return &Stream{rdb: rdb, hubs: map[*goredis.Client]*hub{}}
+}
 
 // Publish implements ports.StreamPublisher. An identity with an empty component
 // or an empty notification id has nothing to nudge and is refused as permanent:
@@ -79,89 +83,83 @@ func classify(err error) error {
 	return err
 }
 
-// subscription is one relay's live view of one identity's nudges: the notification
-// ids published to the identity's stream, from the moment Subscribe returned.
-type subscription struct {
-	ps      *goredis.PubSub
-	key     string
-	ids     chan string
-	closing chan struct{} // closed by Close, to stop a send nobody is reading
-	done    chan struct{} // closed when the pump has stopped
-	once    sync.Once
-	err     error
-}
-
-// IDs delivers the notification id of each nudge, in the order published, and is
-// closed when the subscription ends: its context ended, it was closed, or the
-// connection could not be kept.
-func (s *subscription) IDs() <-chan string { return s.ids }
-
-// Close ends the subscription and returns when the server has dropped it, so a
-// count of subscribers read afterwards no longer includes this one. It is safe to
-// call more than once.
-func (s *subscription) Close() error {
-	s.once.Do(func() {
-		close(s.closing)
-		if err := s.ps.SUnsubscribe(context.Background(), s.key); err != nil {
-			s.err = fmt.Errorf("redis stream: unsubscribe: %w", err)
-			_ = s.ps.Close() // the server cannot be asked, so the connection is what ends it
-		}
-	})
-	<-s.done
-	return s.err
-}
-
 // Subscribe opens id's stream. It returns once the server has confirmed the
 // subscription, so anything published afterwards is delivered. ctx bounds the
 // subscription as well as the call. A relay passes the authenticated session's
 // identity, never one a client supplied (D16).
+//
+// Streams share the connection to the server that holds their keys, and streams
+// of one identity share one subscription on it.
 func (s *Stream) Subscribe(ctx context.Context, id domain.Identity) (ports.Subscription, error) {
 	if err := id.Validate(); err != nil {
 		return nil, fmt.Errorf("redis stream: %w: %w", domain.ErrPermanent, err)
 	}
 	key := domain.StreamKey(id)
-	ps := s.rdb.SSubscribe(ctx, key)
-	if _, err := ps.Receive(ctx); err != nil {
-		_ = ps.Close()
+	h, err := s.hubFor(ctx, key)
+	if err != nil {
+		return nil, fmt.Errorf("redis stream: subscribe: %w", err)
+	}
+	sub, reply, err := h.join(key)
+	if err != nil {
 		return nil, fmt.Errorf("redis stream: subscribe: %w", classify(err))
 	}
-	sub := &subscription{
-		ps:      ps,
-		key:     key,
-		ids:     make(chan string),
-		closing: make(chan struct{}),
-		done:    make(chan struct{}),
+	select {
+	case <-reply.done:
+	case <-ctx.Done():
+		_ = sub.Close()
+		return nil, fmt.Errorf("redis stream: subscribe: %w", ctx.Err())
 	}
-	go sub.pump(ctx, ps.ChannelWithSubscriptions())
+	if reply.err != nil {
+		_ = sub.Close()
+		return nil, fmt.Errorf("redis stream: subscribe: %w", reply.err)
+	}
+	h.mu.Lock()
+	sub.unwatch = context.AfterFunc(ctx, func() { _ = sub.Close() })
+	h.mu.Unlock()
 	return sub, nil
 }
 
-// pump moves messages from the connection to IDs until the subscription ends.
-func (s *subscription) pump(ctx context.Context, events <-chan interface{}) {
-	defer close(s.done)
-	defer close(s.ids)
-	defer func() { _ = s.ps.Close() }()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case ev, ok := <-events:
-			if !ok {
-				return
-			}
-			switch e := ev.(type) {
-			case *goredis.Message:
-				select {
-				case s.ids <- e.Payload:
-				case <-s.closing: // Close is waiting for the server's confirmation
-				case <-ctx.Done():
-					return
-				}
-			case *goredis.Subscription:
-				if e.Kind == "sunsubscribe" {
-					return
-				}
-			}
+// hubFor is the shared connection to the server that serves key.
+func (s *Stream) hubFor(ctx context.Context, key string) (*hub, error) {
+	var (
+		node   *goredis.Client
+		resume bool
+		moved  = func() {}
+	)
+	switch c := s.rdb.(type) {
+	case *goredis.Client:
+		node, resume = c, true
+	case *goredis.ClusterClient:
+		master, err := c.MasterForKey(ctx, key)
+		if err != nil {
+			return nil, err
 		}
+		node, moved = master, func() { c.ReloadState(context.WithoutCancel(ctx)) }
+	default:
+		return nil, fmt.Errorf("%w: a live stream needs a *redis.Client or a *redis.ClusterClient, not %T", domain.ErrPermanent, s.rdb)
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, errStreamClosed
+	}
+	h := s.hubs[node]
+	if h == nil {
+		h = newHub(ctx, node, resume, moved)
+		s.hubs[node] = h
+	}
+	return h, nil
+}
+
+// Close ends every stream and the connections they shared. Publishing still works.
+func (s *Stream) Close() error {
+	s.mu.Lock()
+	s.closed = true
+	hubs := s.hubs
+	s.hubs = map[*goredis.Client]*hub{}
+	s.mu.Unlock()
+	for _, h := range hubs {
+		h.close()
+	}
+	return nil
 }

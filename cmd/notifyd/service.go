@@ -149,6 +149,7 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (*Service, error) 
 		return func(err error) { log.Error(what, "error", err.Error()) }
 	}
 	stream := redis.NewStream(s.rdb)
+	s.closers = append(s.closers, func() { _ = stream.Close() }) // before the client: closers run last first
 	precheck := redis.NewPreCheck(s.rdb, redis.WithMaxTTL(engine.PreCheckTTL),
 		redis.WithErrorHandler(func(op string, err error) { log.Warn("pre-check", "op", op, "error", err.Error()) }))
 	quota := redis.NewQuota(s.rdb, pg.Quotas,
@@ -491,7 +492,7 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, channels ports
 	streams, endStreams := context.WithCancel(context.WithoutCancel(ctx))
 	s.closers = append(s.closers, endStreams)
 	handler, err := httpapi.New(httpDeps, httpapi.WithErrorHandler(fault("http")), httpapi.WithMetrics(metrics), httpapi.WithStreamsUntil(streams),
-		httpapi.WithAccessLog(log))
+		httpapi.WithAccessLog(log), httpapi.WithStreamLimits(cfg.MaxStreams, cfg.MaxStreamsPerRecipient))
 	if err != nil {
 		return fmt.Errorf("build the REST surface: %w", err)
 	}

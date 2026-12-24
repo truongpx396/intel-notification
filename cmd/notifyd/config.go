@@ -9,6 +9,7 @@ import (
 	"time"
 
 	notify "github.com/truongpx396/intel-notification"
+	"github.com/truongpx396/intel-notification/adapters/driving/httpapi"
 	"github.com/truongpx396/intel-notification/domain"
 )
 
@@ -49,6 +50,8 @@ type Config struct {
 	// JWKSTTL and JWKSMinRefetch are how long a realm's keys are used, and the shortest interval between two
 	// fetches of them (an unknown key id, a signature that stops verifying, a retry after a failure).
 	JWKSTTL, JWKSMinRefetch time.Duration
+	// MaxStreams and MaxStreamsPerRecipient bound the live streams this process holds at once.
+	MaxStreams, MaxStreamsPerRecipient int
 	// NATSReplicas is the replication of the ingest stream. JetStream with a replicated stream (R3) is what
 	// makes an acknowledged publish survive a node (bus-subjects.md); one replica is for development.
 	NATSReplicas int
@@ -184,6 +187,15 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	dur("NOTIFY_JWKS_MIN_REFETCH", &c.JWKSMinRefetch)
 	if c.JWKSTTL <= 0 || c.JWKSMinRefetch <= 0 {
 		bad("NOTIFY_JWKS_TTL", "the keys' ttl and the refetch interval must both be positive")
+	}
+	c.MaxStreams, c.MaxStreamsPerRecipient = httpapi.DefaultMaxStreams, httpapi.DefaultMaxStreamsPerRecipient
+	num("NOTIFY_MAX_STREAMS", &c.MaxStreams)
+	num("NOTIFY_MAX_STREAMS_PER_RECIPIENT", &c.MaxStreamsPerRecipient)
+	if c.MaxStreams <= 0 {
+		bad("NOTIFY_MAX_STREAMS", "must be positive")
+	}
+	if c.MaxStreamsPerRecipient <= 0 {
+		bad("NOTIFY_MAX_STREAMS_PER_RECIPIENT", "must be positive")
 	}
 	c.NATSReplicas = 1
 	num("NOTIFY_INGEST_REPLICAS", &c.NATSReplicas)
