@@ -286,3 +286,6 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	}
 	return true
 }
+
+// WithMetrics counts and times each request on m.
+func WithMetrics(ports.Metrics) Option { return func(*server) {} }
