@@ -18,8 +18,9 @@ type All struct {
 	Inbox        ports.InboxStore
 	Prefs        ports.PreferenceStore
 	Suppressions ports.SuppressionStore
-	Quotas       *Quotas // ports.QuotaPolicies and ports.QuotaLimits, over channel_quotas
-	Topics       *Topics // ports.TopicRegistry and ports.TopicWriter
+	Operator     ports.OperatorStore // what an operator reads
+	Quotas       *Quotas             // ports.QuotaPolicies and ports.QuotaLimits, over channel_quotas
+	Topics       *Topics             // ports.TopicRegistry and ports.TopicWriter
 	Templates    *Templates
 	Addresses    *Addresses
 	Providers    *Providers // ports.ProviderStore, over channel_providers
@@ -34,6 +35,7 @@ func NewAll(pool *pgxpool.Pool, opts ...Option) *All {
 		Inbox:        NewInbox(pool, opts...),
 		Prefs:        NewPreferences(pool, opts...),
 		Suppressions: NewSuppressions(pool, opts...),
+		Operator:     NewOperator(pool, opts...),
 		Quotas:       NewQuotas(pool),
 		Topics:       NewTopics(pool, opts...),
 		Templates:    NewTemplates(pool, opts...),

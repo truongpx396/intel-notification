@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -146,6 +147,7 @@ type serviceOpts struct {
 	before func(*pgtest.DB)
 	// unstarted builds the service and leaves Run to the test.
 	unstarted bool
+	adminUI   bool
 }
 
 func startServiceWith(t *testing.T, o serviceOpts) *world {
@@ -215,6 +217,7 @@ VALUES ('local', 'email', 'resend', 0, $1::jsonb, $2)`,
 			"NOTIFY_PUBLIC_URL":             "http://notify.example.test",
 			"NOTIFY_UNSUBSCRIBE_KEYS":       "k1=" + write("unsub-key", strings.Repeat("u", 40)),
 			"NOTIFY_OPERATOR_TOKENS":        operatorTokens,
+			"NOTIFY_ADMIN_UI":               strconv.FormatBool(o.adminUI),
 			"NOTIFY_POLL_INTERVAL":          "50ms",
 			"NOTIFY_INGEST_NATS_URL":        o.natsURL,
 			"NOTIFY_INGEST_REPLICAS":        o.natsReplicas,
@@ -444,6 +447,96 @@ func TestNS011AProducerThatKnowsOnlyTheAPIGetsOneNotificationDeliveredOnTwoChann
 	}
 	if code, body := erase("Bearer operator-secret"); code != http.StatusOK || !strings.Contains(body, "notifications") {
 		t.Errorf("erasure with the operator's token: %d %s, want 200 and the rows removed per table", code, body)
+	}
+}
+
+// operatorGet asks the running service a read as the operator of realm local, and decodes its 200.
+func (w *world) operatorGet(path string, into any) {
+	w.t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, "http://"+w.svc.HTTPAddr()+path, nil)
+	req.Header.Set("Authorization", "Bearer operator-secret")
+	r, err := http.DefaultClient.Do(req)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	defer r.Body.Close()
+	b, _ := io.ReadAll(r.Body)
+	if r.StatusCode != http.StatusOK {
+		w.t.Fatalf("GET %s = %d %s, want 200", path, r.StatusCode, b)
+	}
+	if err := json.Unmarshal(b, into); err != nil {
+		w.t.Fatalf("GET %s: %v in %s", path, err, b)
+	}
+}
+
+// T044b through the service: what an operator reads of one notification that was really delivered.
+func TestAnOperatorReadsWhatTheServiceDid(t *testing.T) {
+	t.Parallel()
+	w := startService(t, true)
+	if failedAt, err := w.scenario(false); err != nil {
+		t.Fatalf("the scenario failed at %q: %v", failedAt, err)
+	}
+
+	var history struct {
+		Items []struct {
+			Topic      string `json:"topic"`
+			IdemKey    string `json:"idem_key"`
+			Deliveries []struct{ Channel, State string }
+		} `json:"items"`
+	}
+	w.operatorGet("/admin/recipients/notifications?tenant_kind=workspace&tenant_id=w1&recipient_kind=user&recipient_id=ada", &history)
+	if len(history.Items) != 1 || history.Items[0].IdemKey != "invoice:42:overdue" || len(history.Items[0].Deliveries) != 2 {
+		t.Errorf("history %+v, want the notification with its two deliveries", history.Items)
+	}
+	var deliveries struct {
+		Items []struct{ Channel, Outcome string }
+	}
+	w.operatorGet("/admin/notifications/deliveries?tenant_kind=workspace&tenant_id=w1", &deliveries)
+	if len(deliveries.Items) != 2 || deliveries.Items[0].Outcome != "delivered" || deliveries.Items[1].Outcome != "delivered" {
+		t.Errorf("deliveries %+v, want both delivered", deliveries.Items)
+	}
+	var catalog struct {
+		Realm    string
+		Channels []string
+		Topics   []struct{ Topic string }
+	}
+	w.operatorGet("/admin/catalog", &catalog)
+	if catalog.Realm != "local" || !slices.Contains(catalog.Channels, "email") || len(catalog.Topics) != 1 || catalog.Topics[0].Topic != "invoice_overdue" {
+		t.Errorf("catalog %+v, want realm local, its topic and its channels", catalog)
+	}
+	var dead struct{ Items []any }
+	w.operatorGet("/admin/notifications/dead-letters", &dead)
+	if dead.Items == nil || len(dead.Items) != 0 {
+		t.Errorf("dead letters %+v, want an empty list", dead.Items)
+	}
+	var defaults struct {
+		Preferences []struct{ Topic, Channel string }
+	}
+	w.operatorGet("/admin/tenants/workspace/w1/preferences", &defaults)
+	if defaults.Preferences == nil || len(defaults.Preferences) != 0 {
+		t.Errorf("defaults %+v, want none set", defaults.Preferences)
+	}
+}
+
+// T044c through the service: the admin page is there when the service is told to serve it, and not before.
+func TestTheServiceServesTheAdminPageOnlyWhenAskedTo(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		on   bool
+		want int
+	}{{true, http.StatusOK}, {false, http.StatusNotFound}} {
+		t.Run(strconv.FormatBool(tc.on), func(t *testing.T) {
+			t.Parallel()
+			w := startServiceWith(t, serviceOpts{adminUI: tc.on})
+			r, err := http.Get("http://" + w.svc.HTTPAddr() + "/admin/ui/")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Body.Close()
+			if r.StatusCode != tc.want {
+				t.Errorf("GET /admin/ui/ = %d, want %d", r.StatusCode, tc.want)
+			}
+		})
 	}
 }
 

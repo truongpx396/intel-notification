@@ -154,7 +154,8 @@ One row per finished delivery, appended by the terminal transition. `outcome` is
 `suppressed`, `no_address`, `max_attempts`, `rejected`, `expired`, `canceled`, `dropped_quota`,
 `fanned_out` ([D12](design-decisions.md#d12)). Carries `provider_message_id` — indexed with the channel,
 so a bounce callback finds its delivery — and the latest `provider_status`. Range-partitioned by
-`completed_at`, retired after `DeliveryLogRetention`. It is what `Notifier.Status` reads.
+`completed_at`, retired after `DeliveryLogRetention`. It is what `Notifier.Status` reads, and what an operator
+lists, latest first, by the index on `(realm, completed_at, id)` ([D70](design-decisions.md#d70)).
 
 ### `notification_broadcasts` — broadcast jobs
 
@@ -194,7 +195,8 @@ Only `max_attempts`, `rejected` and bus `poison` ([D8](design-decisions.md#d8)).
 filtering and erasure), the queue row as `payload` — never rendered content — the reason, attempts, last
 error, and `replayed_at`. A bus poison carries the identity its body names and the body, or, when the body
 does not name both, only its hash and size ([D35](design-decisions.md#d35)). Partitioned, retained for
-`DeadLetterRetention`.
+`DeadLetterRetention`. An operator lists them newest first by the index on `(realm, created_at, id)`
+([D70](design-decisions.md#d70)).
 
 ### `digest_buffer` — coalescing windows
 

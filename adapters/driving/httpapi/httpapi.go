@@ -62,6 +62,9 @@ type Deps struct {
 	// Catalog serves PUT /admin/recipients/addresses, the REST twin of Catalog.PutAddresses. Required with
 	// Operator to serve it; nil: it is not.
 	Catalog ports.Catalog
+	// Reads serves the operator's reads: the dead letters, the delivery history, a recipient's history, a
+	// tenant's defaults and the realm's catalog. Nil, or no Operator: none is served.
+	Reads ports.OperatorReads
 	// Stream serves /notifications/stream; nil: it is not served.
 	Stream   ports.StreamSubscriber
 	Identify IdentityFunc
@@ -75,6 +78,10 @@ type Deps struct {
 
 // Option configures the surface.
 type Option func(*server)
+
+// WithAdminUI serves the admin page at /admin/ui/: static files that call the operator routes with the token
+// their user types (D71). It needs Deps.Operator and Deps.Reads. Off unless asked for.
+func WithAdminUI() Option { return func(s *server) { s.adminUI = true } }
 
 // WithErrorHandler is given every fault of the engine's own that the surface hides from the caller.
 func WithErrorHandler(h func(error)) Option { return func(s *server) { s.onError = h } }
@@ -123,6 +130,7 @@ type server struct {
 	metrics   ports.Metrics   // nil: nothing is counted
 	streams   <-chan struct{} // closed when live streams are to end; nil: never
 	limits    streamLimits
+	adminUI   bool
 
 	depsMu sync.Mutex
 	down   map[string]bool // dependencies that only degrade, and whether they failed their last probe
@@ -167,6 +175,17 @@ func New(d Deps, opts ...Option) (http.Handler, error) {
 	for _, o := range opts {
 		o(s)
 	}
+	if s.adminUI {
+		if d.Operator == nil {
+			missing = append(missing, "Operator (the admin page signs in with an operator token)")
+		}
+		if d.Reads == nil {
+			missing = append(missing, "Reads (the admin page shows what they return)")
+		}
+		if len(missing) > 0 {
+			return nil, fmt.Errorf("httpapi: needs Deps.%v", missing)
+		}
+	}
 
 	mux := http.NewServeMux()
 	// Recipient routes.
@@ -195,6 +214,16 @@ func New(d Deps, opts ...Option) (http.Handler, error) {
 		if d.Catalog != nil {
 			mux.HandleFunc("PUT /admin/recipients/addresses", s.operator(s.putAddresses))
 		}
+		if d.Reads != nil {
+			mux.HandleFunc("GET /admin/notifications/dead-letters", s.operator(s.deadLetters))
+			mux.HandleFunc("GET /admin/notifications/deliveries", s.operator(s.deliveries))
+			mux.HandleFunc("GET /admin/tenants/{tenant_kind}/{tenant_id}/preferences", s.operator(s.tenantDefaults))
+			mux.HandleFunc("GET /admin/recipients/notifications", s.operator(s.recipientHistory))
+			mux.HandleFunc("GET /admin/catalog", s.operator(s.listing))
+		}
+	}
+	if s.adminUI {
+		s.consoleRoutes(mux)
 	}
 	if len(d.Webhooks) > 0 {
 		mux.HandleFunc("POST /webhooks/{channel}/{provider}", s.webhook)
@@ -300,7 +329,7 @@ func (s *server) fail(w http.ResponseWriter, err error) {
 		// Absent and someone else's are one answer, and it does not repeat the id (NR-008).
 		writeError(w, http.StatusNotFound, "not found")
 	case errors.Is(err, domain.ErrInvalidCursor):
-		writeError(w, http.StatusBadRequest, "the cursor is not one this inbox issued")
+		writeError(w, http.StatusBadRequest, "the cursor is not one this list issued")
 	case errors.Is(err, domain.ErrNotReplayable):
 		writeError(w, http.StatusConflict, "this dead letter holds no delivery to replay: the producer must resend it")
 	case isRefusal(err):

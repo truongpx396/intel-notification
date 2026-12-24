@@ -375,3 +375,24 @@ func TestTheLogLevelIsConfigurable(t *testing.T) {
 		})
 	}
 }
+
+func TestTheAdminPageIsOffUnlessAskedForAndNeedsAnOperator(t *testing.T) {
+	t.Parallel()
+	// An operator token alone does not turn it on: the page is asked for by name.
+	operated := good()
+	operated["NOTIFY_OPERATOR_TOKENS"] = "env:T"
+	off, err := LoadConfig(env(operated))
+	if err != nil || off.AdminUI {
+		t.Fatalf("AdminUI = %v, %v: want it off unless asked for", off.AdminUI, err)
+	}
+	kv := good()
+	kv["NOTIFY_ADMIN_UI"] = "true"
+	if _, err := LoadConfig(env(kv)); err == nil || !strings.Contains(err.Error(), "NOTIFY_ADMIN_UI") {
+		t.Errorf("an admin page nobody can sign in to: err = %v, want it refused by name", err)
+	}
+	kv["NOTIFY_OPERATOR_TOKENS"] = "env:T"
+	on, err := LoadConfig(env(kv))
+	if err != nil || !on.AdminUI {
+		t.Errorf("AdminUI = %v, %v: want it on", on.AdminUI, err)
+	}
+}

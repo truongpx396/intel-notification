@@ -81,6 +81,19 @@ type Admin interface {
 	SetTenantPreferences(ctx context.Context, realm domain.Realm, ps []domain.TenantPreference) error
 }
 
+// OperatorReads is what an operator looks at (T044b, D70): what failed, what became of a delivery, what a
+// recipient was sent, what a tenant was set to, and what a realm can send. It changes nothing: the
+// changes are Admin's and Notifier's. The realm is the operator credential's (NR-009). A filter that
+// cannot mean what it says is a *domain.ValidationError.
+type OperatorReads interface {
+	DeadLetters(ctx context.Context, realm domain.Realm, f domain.DeadLetterFilter) (domain.DeadLetterPage, error)
+	DeadLetterCounts(ctx context.Context, realm domain.Realm, t domain.Tenant) ([]domain.DeadLetterCount, error)
+	Deliveries(ctx context.Context, realm domain.Realm, f domain.DeliveryFilter) (domain.DeliveryPage, error)
+	RecipientHistory(ctx context.Context, id domain.Identity, q domain.HistoryQuery) (domain.RecipientHistory, error)
+	TenantPreferences(ctx context.Context, realm domain.Realm, t domain.Tenant) ([]domain.TenantPreference, error)
+	Listing(ctx context.Context, realm domain.Realm) (domain.CatalogListing, error)
+}
+
 // Catalog is the management surface of service mode (D31): what a producer in any language does through
 // the Catalog service instead of compiling it into the process. Topics, templates and addresses are
 // data a producer registers, so a service started from this repository needs no host code (NR-017,

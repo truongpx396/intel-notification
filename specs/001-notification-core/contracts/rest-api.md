@@ -55,7 +55,7 @@ leaked link disables one preference, not everything), and valid for at least 60 
 
 | Method | Path | Purpose | Notes |
 |---|---|---|---|
-| GET | `/admin/tenants/{tenant_kind}/{tenant_id}/preferences` | A tenant's defaults and locks | Operator, or a host-authorized tenant administrator |
+| GET | `/admin/tenants/{tenant_kind}/{tenant_id}/preferences` | A tenant's defaults and locks | Operator, or a host-authorized tenant administrator. `{preferences: [{topic, channel, enabled, locked}]}`: what was set, which is empty until something is |
 | PUT | `/admin/tenants/{tenant_kind}/{tenant_id}/preferences` | Set them | Body `[{topic, channel, enabled, locked}]`. Essential topics cannot be disabled. The rows are stored together or not at all: a refusal (`422`, with the first refused `row`) stores none of them, so a tenant is never left with half a policy. A later row for the same topic and channel replaces an earlier one |
 
 ## Operator
@@ -63,17 +63,24 @@ leaked link disables one preference, not everything), and valid for at least 60 
 | Method | Path | Purpose | Notes |
 |---|---|---|---|
 | POST | `/admin/notifications/broadcast` | Announce to an audience | Body `{tenant, audience \| recipients, topic, data, title?, body?, priority?, idem_key}`. Records a durable broadcast and returns `202` with `{broadcast_id, applied, content_mismatch}`; a reused `idem_key` with another audience or message is `applied: false, content_mismatch: true`, and nothing is sent (D68); audited (NR-020) |
-| GET | `/admin/notifications/dead-letters` | Inspect dead letters | Filter by tenant, channel, `reason` (`max_attempts \| rejected \| poison`). Correct outcomes (suppressed, no address) are not here — see `/admin/notifications/deliveries` |
+| GET | `/admin/notifications/dead-letters` | Inspect dead letters | `?tenant_kind=&tenant_id=&channel=&reason=&include_replayed=&limit=&cursor=`; `reason` is `max_attempts \| rejected \| poison`. Newest first. Each says what failed and why, and `replayable`; no payload and no address. The first page adds `counts`, by reason and channel, of what nobody replayed. Correct outcomes (suppressed, no address) are not here — see `/admin/notifications/deliveries` |
 | POST | `/admin/notifications/dead-letters/{id}/replay` | Re-drive one | Enqueues a fresh delivery and records `replayed_at`, once per dead letter |
-| GET | `/admin/notifications/deliveries` | Delivery history | Filter by tenant, channel, outcome, time |
+| GET | `/admin/notifications/deliveries` | Delivery history | `?tenant_kind=&tenant_id=&recipient_kind=&recipient_id=&channel=&outcome=&since=&until=&limit=&cursor=`; a recipient needs its tenant; `since` is in and `until` is out, RFC 3339. Latest first |
+| GET | `/admin/recipients/notifications` | Did they get it? | `?tenant_kind=&tenant_id=&recipient_kind=&recipient_id=` (all required) `&topic=&idem_key=&limit=&cursor=`. The recipient's notifications, newest first, with their states (seen, read, archived, canceled) and every delivery: `pending`, `waiting_digest` or the outcome, and the `dead_letter_id` of one that can be replayed. A title, never a body or data ([D70](../design-decisions.md#d70)) |
+| GET | `/admin/catalog` | What this realm can send | `{realm, channels, topics: [{topic, default_channels, fallback, default_priority, essential}]}` |
 | PUT | `/admin/recipients/addresses` | Replace one recipient's addresses on one channel | Body `{tenant, recipient, channel, addresses: [{value, locale?, timezone?}]}`. The REST twin of `Catalog.PutAddresses`, for operators and the e2e suite |
 | POST | `/admin/erasure` | Erase a recipient | Body `{tenant, recipient}`. Returns rows removed per table; the erasure is recorded by hash ([D35](../design-decisions.md#d35)) |
 
-**Not served yet**, because their ports do not exist ([tasks.md](../tasks.md), T044b): `GET` of a tenant's
-defaults, `GET /admin/notifications/dead-letters` and `GET /admin/notifications/deliveries`. A route whose
-dependency is absent is not registered, so it is a `404`. `PUT /admin/recipients/addresses` is served when the surface
-is given both an operator credential and a `Catalog` (T048); the realm of an administrative call is its operator
-token's, and a body that names one is refused.
+A list answers `{items, next_cursor?}`, at most 200 items and 50 unless `limit` says otherwise. A read takes the
+parameters named above and no other, each once: an unknown one is a `400`, so a misspelled filter cannot pass for a
+filter. A route whose dependency is absent is not registered, so it is a `404`. `PUT /admin/recipients/addresses` is
+served when the surface is given both an operator credential and a `Catalog` (T048); the realm of an administrative
+call is its operator token's, and a body or a query that names one is refused.
+
+`GET /admin/ui/` is the admin page ([D71](../design-decisions.md#d71)): static files with no data and no credential,
+served only when the service is asked to (`NOTIFY_ADMIN_UI`, or `WithAdminUI` in a host that mounts the surface). It
+has no route of its own: it calls the routes above with the operator token its user types, so it can do what that
+token can and no more. It is served with a content security policy that runs only its own files.
 
 ## Health
 

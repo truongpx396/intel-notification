@@ -184,6 +184,21 @@ your host constructs. In service mode `channel_providers.secret_ref` references 
 a secret-manager URI — and the schema rejects a value with no scheme, which catches a key pasted into the
 table before it reaches a backup.
 
+## The admin page
+
+`NOTIFY_ADMIN_UI=true` serves a page at `/admin/ui/` ([D71](../specs/001-notification-core/design-decisions.md#d71)).
+It is off by default. It holds no data of its own: everything it shows and does goes through the `/admin` routes with
+the operator token a person types into it.
+
+- **That token is in the browser**, in the tab's session storage, until sign-out or the tab closes. It can message
+  every user of its realm and, through the API, erase them. A browser extension or someone at an unlocked screen can
+  use it.
+- **Keep `/admin` private.** Put it on an internal network or behind a proxy that authenticates people, and serve it
+  over TLS: the token travels in every request.
+- **Nothing records who.** A token names a realm, not a person. For an audit trail of people, keep it at the proxy.
+- What the page shows was written by producers and providers. It is written as text, never markup, and the content
+  security policy runs only the page's own files and calls only its own origin.
+
 ## Multi-tenant deployments
 
 - Quotas are per `(realm, tenant, channel)` with a realm-wide default, and an exhausted tenant's backlog

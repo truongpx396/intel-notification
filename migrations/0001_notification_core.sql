@@ -344,6 +344,10 @@ CREATE INDEX notification_deliveries_notification_idx
     WHERE notification_id IS NOT NULL;
 CREATE INDEX notification_deliveries_recipient_idx
     ON notification_deliveries (realm, tenant_kind, tenant_id, recipient_kind, recipient_id);
+-- An operator's history, latest first across a realm (D70). Without it each page of it sorts every row
+-- the realm has kept. completed_at only grows, so an insert lands at the right-hand edge.
+CREATE INDEX notification_deliveries_recent_idx
+    ON notification_deliveries (realm, completed_at DESC, id DESC);
 
 CREATE TABLE notification_deliveries_2026m09 PARTITION OF notification_deliveries
     FOR VALUES FROM ('2026-09-01 00:00:00+00') TO ('2026-10-01 00:00:00+00');

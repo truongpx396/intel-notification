@@ -49,6 +49,8 @@ type Config struct {
 	RecipientAud      string
 	ProducerAud       string
 	OperatorTokens    []RealmRef
+	// AdminUI serves the admin page at /admin/ui/ on the REST surface (D71).
+	AdminUI bool
 	// ResendWebhookSecrets are the secrets Resend signs each realm's webhooks with: more than one for a realm
 	// while a secret is rotated.
 	ResendWebhookSecrets []RealmRef
@@ -253,6 +255,10 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 
 	c.OperatorTokens = parseRealmRefs(str("NOTIFY_OPERATOR_TOKENS", ""), c.Bindings.Realms(), func(msg string) { bad("NOTIFY_OPERATOR_TOKENS", "%s", msg) })
+	c.AdminUI = flag("NOTIFY_ADMIN_UI")
+	if c.AdminUI && len(c.OperatorTokens) == 0 {
+		bad("NOTIFY_ADMIN_UI", "the admin page signs in with an operator token, and NOTIFY_OPERATOR_TOKENS names none")
+	}
 	c.ResendWebhookSecrets = parseRealmRefs(str("NOTIFY_RESEND_WEBHOOK_SECRETS", ""), c.Bindings.Realms(), func(msg string) { bad("NOTIFY_RESEND_WEBHOOK_SECRETS", "%s", msg) })
 	c.ShutdownGrace = e.ClaimLease
 	if c.ShutdownGrace == 0 {

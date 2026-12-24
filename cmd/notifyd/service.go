@@ -518,14 +518,19 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, topics *cache.
 	if err != nil {
 		return fmt.Errorf("build Admin: %w", err)
 	}
+	reads, err := app.NewOperator(engine, app.Deps{Channels: channels, OperatorStore: pg.Operator, Topics: topics})
+	if err != nil {
+		return fmt.Errorf("build the operator's reads: %w", err)
+	}
 	catalog, err := app.NewCatalog(app.Deps{Channels: channels, TopicWriter: topics, TemplateWriter: pg.Templates, AddressWriter: pg.Addresses})
 	if err != nil {
 		return fmt.Errorf("build the Catalog: %w", err)
 	}
 	// The transports are handed ports and not the use-cases behind them: the transport never sees an app type.
 	var (
-		catalogPort ports.Catalog = catalog
-		adminPort   ports.Admin   = admin
+		catalogPort ports.Catalog       = catalog
+		adminPort   ports.Admin         = admin
+		readsPort   ports.OperatorReads = reads
 	)
 
 	// -- who may call
@@ -555,7 +560,7 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, topics *cache.
 
 	// -- REST
 	httpDeps := httpapi.Deps{
-		Inbox: inbox, Notifier: &route.Notifier{Route: pick}, Admin: admin, Catalog: catalogPort, Stream: stream,
+		Inbox: inbox, Notifier: &route.Notifier{Route: pick}, Admin: admin, Catalog: catalogPort, Reads: readsPort, Stream: stream,
 		Identify: recipients.Identify,
 		Ready: []httpapi.Check{
 			{Name: "postgres", Run: s.pool.Ping},
@@ -576,8 +581,15 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, topics *cache.
 	httpDeps.Webhooks = webhooks
 	streams, endStreams := context.WithCancel(context.WithoutCancel(ctx))
 	s.closers = append(s.closers, endStreams)
-	handler, err := httpapi.New(httpDeps, httpapi.WithErrorHandler(fault("http")), httpapi.WithMetrics(metrics), httpapi.WithStreamsUntil(streams),
-		httpapi.WithAccessLog(log), httpapi.WithStreamLimits(cfg.MaxStreams, cfg.MaxStreamsPerRecipient))
+	httpOpts := []httpapi.Option{
+		httpapi.WithErrorHandler(fault("http")), httpapi.WithMetrics(metrics), httpapi.WithStreamsUntil(streams),
+		httpapi.WithAccessLog(log), httpapi.WithStreamLimits(cfg.MaxStreams, cfg.MaxStreamsPerRecipient),
+	}
+	if cfg.AdminUI {
+		log.Warn("the admin page is served at /admin/ui/: whoever signs in with an operator token can message and erase this realm's users, so keep /admin off the public internet (docs/security.md)")
+		httpOpts = append(httpOpts, httpapi.WithAdminUI())
+	}
+	handler, err := httpapi.New(httpDeps, httpOpts...)
 	if err != nil {
 		return fmt.Errorf("build the REST surface: %w", err)
 	}

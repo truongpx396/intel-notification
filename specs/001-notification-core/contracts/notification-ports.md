@@ -557,6 +557,17 @@ type Admin interface {
 	SetTenantPreferences(ctx context.Context, realm Realm, ps []TenantPreference) error
 }
 
+// OperatorReads is what an operator looks at (T044b, D70). It changes nothing. The realm is the
+// operator credential's; a filter that cannot mean what it says is a *ValidationError.
+type OperatorReads interface {
+	DeadLetters(ctx context.Context, realm Realm, f DeadLetterFilter) (DeadLetterPage, error)
+	DeadLetterCounts(ctx context.Context, realm Realm, t Tenant) ([]DeadLetterCount, error)
+	Deliveries(ctx context.Context, realm Realm, f DeliveryFilter) (DeliveryPage, error)
+	RecipientHistory(ctx context.Context, id Identity, q HistoryQuery) (RecipientHistory, error)
+	TenantPreferences(ctx context.Context, realm Realm, t Tenant) ([]TenantPreference, error)
+	Listing(ctx context.Context, realm Realm) (CatalogListing, error)
+}
+
 // Webhook is one provider's callback endpoint, served at /webhooks/{channel}/{provider}
 // (NR-032, D14). It is a driving port implemented beside the provider's channel, so the HTTP
 // surface depends on no provider; the header is net/http's Header, passed as the map it is.
@@ -742,6 +753,18 @@ type PreferenceStore interface {
 	SetSchedule(ctx context.Context, id Identity, s DeliverySchedule) error
 	SetTenant(ctx context.Context, realm Realm, p TenantPreference) error
 	SetTenants(ctx context.Context, realm Realm, ps []TenantPreference) error // all of them, or none
+}
+
+// OperatorStore is what an operator reads (T044b, D70), bounded to one realm by its argument or the
+// identity's. The queue, history and dead-letter tables have no row-level security, so the realm is in
+// every statement's predicate; a recipient's inbox rows are read under that recipient's scope. A cursor
+// the store did not issue is ErrInvalidCursor.
+type OperatorStore interface {
+	DeadLetters(ctx context.Context, realm Realm, f DeadLetterFilter) (DeadLetterPage, error) // newest first; no payload
+	DeadLetterCounts(ctx context.Context, realm Realm, t Tenant) ([]DeadLetterCount, error)   // unreplayed, by reason and channel
+	Deliveries(ctx context.Context, realm Realm, f DeliveryFilter) (DeliveryPage, error)      // latest first
+	RecipientHistory(ctx context.Context, id Identity, q HistoryQuery) (RecipientHistory, error) // one snapshot
+	TenantPreferences(ctx context.Context, realm Realm, t Tenant) ([]TenantPreference, error) // by topic, then channel
 }
 
 // TopicRegistry holds topic defaults. In-code in library mode; notification_topics in

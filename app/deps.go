@@ -34,6 +34,7 @@ type Deps struct {
 	Maintenance    ports.Maintenance
 	Prefs          ports.PreferenceStore
 	Suppressions   ports.SuppressionStore
+	OperatorStore  ports.OperatorStore // what the operator's reads look at; only NewOperator uses it
 	// UnsubscribeSigner verifies the one-click unsubscribe tokens the email channel signed (D34). Nil:
 	// the engine issued none, so Inbox.Unsubscribe refuses every token it is shown.
 	UnsubscribeSigner *domain.UnsubscribeSigner

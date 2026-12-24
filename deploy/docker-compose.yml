@@ -98,6 +98,8 @@ services:
       # Local development and e2e only; production uses mTLS on /admin.
       NOTIFY_OPERATOR_TOKENS: env:NOTIFY_OPERATOR_TOKEN
       NOTIFY_OPERATOR_TOKEN: e2e-operator
+      # The admin page at /admin/ui/. Off by default: whoever signs in can message and erase users.
+      NOTIFY_ADMIN_UI: "true"
       # Resend's webhook for realm local is verified with this Svix secret (whsec_ and base64), a throwaway one for
       # the e2e stack; a deployment references its own (D31).
       NOTIFY_RESEND_WEBHOOK_SECRETS: env:NOTIFY_RESEND_WEBHOOK_SECRET

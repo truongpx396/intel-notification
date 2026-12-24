@@ -1130,12 +1130,31 @@ rule above.
       delivery's status, a replay changes nothing, and the next notification to that address is suppressed and never mailed.
       The `webhooks` spec runs the same end to end against the compose stack, with a producer over gRPC and Mailpit. 31 rows in the ledger
       for T044a, one of which survived once (the secrets' rotation, which the config tests do not reach) and was closed.*
-- [ ] <a id="t044b"></a>**T044b** *red → green* The operator's reads: `GET /admin/notifications/dead-letters`
+- [x] <a id="t044b"></a>**T044b** *red → green* The operator's reads: `GET /admin/notifications/dead-letters`
       (the list T032 left to the REST surface), `GET /admin/notifications/deliveries`, and `GET` of a tenant's
       defaults. Each needs a read port that does not exist, so each starts as a *setup* of that port and its
       PostgreSQL adapter, scoped as the tables are (a worker-only read is declared in `verify-schema.sql` TEST 5).
       **Red first:** a list filtered by tenant, channel and reason, paged, and never showing another realm's rows.
       **Mutate:** drop the realm predicate
+      *`ports.OperatorReads` over `ports.OperatorStore` ([D70](design-decisions.md#d70)), `app.Operator` and
+      `postgres.Operator`; `rest-api.md` § Operator has the five routes. Two more than the task names, because a page
+      needs them: one recipient's history (`GET /admin/recipients/notifications`) and the realm's catalog
+      (`GET /admin/catalog`). **Red, witnessed** at the domain, app, PostgreSQL, HTTP and service layers; the lines are
+      in the `test:` commit. Two indexes were added in place, the history's at about 125 bytes of write-ahead log per
+      delivery. 26 rows in the ledger, one of which survived once (the cursor's id, when tied rows sat inside one page)
+      and was closed.*
+- [x] <a id="t044c"></a>**T044c** *red → green* The admin page: failed deliveries and replay, "did they get it?" for
+      one recipient, broadcast, tenant defaults, over the operator routes and nothing else
+      ([D71](design-decisions.md#d71)). **Red first:** the page is not served; the option is accepted with no operator;
+      through a browser, nothing to sign in with. **Mutate:** drop a header of the policy; write a title as markup;
+      send a broadcast that was not confirmed; let one tenant's unsaved edits be saved under another
+      *Plain files under `adapters/driving/httpapi/console`, served when `NOTIFY_ADMIN_UI` asks. **Red, witnessed:**
+      `console_test.go:58: GET /admin/ui/ = 404`, `service_integration_test.go:537: GET /admin/ui/ = 404, want 200`, and
+      the browser tests against the compose stack with no "Operator token" field to fill (all lines in the `test:`
+      commit). Three of the seven browser tests were added with the code and not red first: bulk replay, unsaved tenant
+      edits and a reload while the service is away; each was shown to fail by breaking what it holds. The stack seeds
+      `report_ready`, a topic with no template, so there is a failure to see. 22 rows in the ledger, one of which
+      survived once (the page turning itself on wherever an operator token was set) and was closed.*
 - [x] **T046** [P] *red → green* `driving/grpcserver`, `driving/grpcclient` (satisfies `ports.Notifier`;
       `NotifyTx` returns `ErrTxUnsupported`). Make the T047 gRPC run pass.
       **Red first:** a unit test that `NotifyTx` returns `ErrTxUnsupported` and never opens a transaction.

@@ -72,7 +72,7 @@
   to fan-out, persistence or preferences (NS-008).
 - 📏 **Bounded growth, everywhere.** Partitions, windows, or pending-only by construction.
 - 📜 **Spec-first.** A [constitution](.specify/memory/constitution.md), a normative
-  [specification](specs/001-notification-core/), 69 recorded decisions and 16 invariants — each decision
+  [specification](specs/001-notification-core/), 71 recorded decisions and 16 invariants — each decision
   names the failure it prevents.
 
 ---
@@ -527,15 +527,16 @@ non-goals live in [ROADMAP.md](ROADMAP.md).
 | 7 | Digest, quotas, fairness — leased flush job, Redis counter, noisy-neighbour test | ✅ built |
 | 8 | Maintenance — leased retention jobs, `Admin.Erase`, startup preflight, a record of each job's last clean finish | ✅ built |
 | 9 | Broadcast — a durable record, expanded a page at a time under a lease, resumable at the next page | ✅ built |
-| 10 | Transports — gRPC, REST, SSE relay, in-process port | ✅ built; the operator reads (T044b) are open |
+| 10 | Transports — gRPC, REST, SSE relay, in-process port, the operator reads and admin page | ✅ built |
 | 11 | Service mode — data-backed topics, templates and addresses; the service binary; recipient and producer token verification; the Directory callback; NATS ingest; the Resend webhook | ✅ built |
 | 12 | Boundary gates — arch-lint, depguard, builds with no host present | ✅ built |
 | 13 | Load test and release — capacity harness, integration-guide samples, tag `v0.1.0` | 🚧 not built |
 
 **Not built, and what that means today**
 
-- **Some operator reads wait on their ports.** The dead-letter and delivery lists and the read of a tenant's defaults
-  are not served ([T044b](specs/001-notification-core/tasks.md)).
+- **The admin page is not a user system.** Off by default, it signs in with an operator token, which names a realm and
+  not a person, and keeps it in the browser tab ([D71](specs/001-notification-core/design-decisions.md#d71)). There is
+  no editor for topics or templates and no graphs.
 - **No one-call `New`.** A host assembles `app.Deps` by hand, as above.
 - **PostgreSQL 16 is the supported version, and 17 is tested.** The checkpoint counters moved views in 17 and the code
   reads each where it is, so CI runs the schema and integration suites on both (`make test-pg-next` is the second by hand).
@@ -583,7 +584,7 @@ non-goals live in [ROADMAP.md](ROADMAP.md).
 | [specs/001-notification-core/](specs/001-notification-core/) | the normative specification |
 | [constitution](.specify/memory/constitution.md) | the principles every decision is held to; first in the order of authority |
 | [contracts/notification-ports.md](specs/001-notification-core/contracts/notification-ports.md) | every port, the 16 invariants, the dispatcher algorithm, contract tests, the gRPC surface |
-| [design-decisions.md](specs/001-notification-core/design-decisions.md) | 69 decisions, each with what it prevents — D16–D37 from the architecture review, D38 and D69 from measurement, D39–D68 from building the stages and reviewing what was built |
+| [design-decisions.md](specs/001-notification-core/design-decisions.md) | 71 decisions, each with what it prevents — D16–D37 from the architecture review, D38 and D69 from measurement, D39–D68, D70 and D71 from building the stages and reviewing what was built |
 | [data-model.md](specs/001-notification-core/data-model.md) | tables, keys, RLS, state transitions, retention |
 | [plan.md](specs/001-notification-core/plan.md) | build order and the capacity model |
 | [tasks.md](specs/001-notification-core/tasks.md) | the task list, how a task is worked, and traceability |
