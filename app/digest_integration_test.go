@@ -365,7 +365,7 @@ func TestAWindowThatFailsToFlushDoesNotHoldBackTheOthers(t *testing.T) {
 		recipient := domain.Recipient{Kind: "user", ID: fmt.Sprintf("burst-%d", i)}
 		w, err := e.Digests.AppendDigest(ctx, domain.DigestMember{
 			Identity: domain.Identity{Realm: notifytest.Realm, Tenant: itTenant, Recipient: recipient},
-			Topic:    "t", Channel: "email", Shard: 4, NotificationID: randomUUID(),
+			Topic:    "t", Channel: "email", Shard: 4, NotificationID: randomUUID(), NotificationCreatedAt: e.Clock.Now(),
 		}, time.Hour, 100)
 		if err != nil {
 			t.Fatal(err)
@@ -401,7 +401,7 @@ func TestAPassFlushesEveryShardAndEveryBatch(t *testing.T) {
 			_, err := e.Digests.AppendDigest(ctx, domain.DigestMember{
 				Identity: domain.Identity{Realm: notifytest.Realm, Tenant: itTenant,
 					Recipient: domain.Recipient{Kind: "user", ID: fmt.Sprintf("s%d-u%d", shard, i)}},
-				Topic: "t", Channel: "email", Shard: domain.Shard(shard), NotificationID: randomUUID(),
+				Topic: "t", Channel: "email", Shard: domain.Shard(shard), NotificationID: randomUUID(), NotificationCreatedAt: e.Clock.Now(),
 			}, time.Hour, 100)
 			if err != nil {
 				t.Fatal(err)

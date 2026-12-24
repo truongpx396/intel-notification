@@ -197,7 +197,8 @@ does not name both, only its hash and size ([D35](design-decisions.md#d35)). Par
 
 ### `digest_buffer` — coalescing windows
 
-One row per window; `member_ids` bounded by `DigestMax`. At most one window per
+One row per window; `member_ids` bounded by `DigestMax`, with each member's `created_at` beside it in
+`member_created_at`, so the members are read from the inbox months they are in and no other. At most one window per
 `(recipient, topic, channel)` has `sealed_at IS NULL`; a full or due window is sealed, then flushed once
 ([D4](design-decisions.md#d4)). Flushed windows whose delivery finished are deleted by
 `Maintenance.ExpireDigests`. A window is never flushed before it is sealed, so a digest cannot miss

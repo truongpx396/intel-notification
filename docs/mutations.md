@@ -1967,6 +1967,9 @@ by restoring the stub (`retire-stub`), because the tests were written while Dock
 | 2026-12-24 | R-25 | a batch's connections are kept for the next | four idle connections per host, as before | Killed by `TestTheConnectionsOfABatchAreKeptForTheNext` | `webhook_pool_test.go`: the second batch of 32 opened 28 connections |
 | 2026-12-24 | R-25 | an endpoint has a bounded number of requests in flight | no `MaxConnsPerHost` | Killed by `TestTheRequestsInFlightToOneEndpointAreBounded` | request 65 arrived with 64 in flight |
 | 2026-12-24 | R-26 | one message parked twice at once is one dead letter | each caller locks a key of its own | Killed by `TestPoisonParkedTwiceAtOnceIsOneDeadLetter` | `poison_race_integration_test.go`: 2 dead letters for one message, want 1 |
+| 2026-12-24 | R-27 | a digest's members are read from their own months | the members are joined on id alone | Killed by `TestLoadingADigestOpensOnlyTheMonthsItsMembersAreIn` | `digest_prune_integration_test.go`: opened every month of the inbox |
+| 2026-12-24 | R-27 | a member's month is its row's | the window keeps a time a microsecond off | Killed by the same | Load = 0 members, <nil>, want 2 |
+| 2026-12-24 | R-27 | every member is held with its month | the check counts the ids alone | Killed by `verify-schema.sql` TEST 7 | a member was held without its month |
 
 **Stage 11 (T048–T052), how the rows above were made.** Each row was run: the change was made to the committed file, the
 named suite run, the failure read, and the file restored. A row marked **SURVIVED** is a gap that was found and closed (and has a

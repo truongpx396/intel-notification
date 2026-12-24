@@ -89,7 +89,7 @@ func TestNS012AnErasedRecipientLeavesNothingAndTheirSuppressionStays(t *testing.
 		t.Fatalf("Notify(k3) = %+v, %v", pending, err)
 	}
 	if _, err := e.Digests.AppendDigest(t.Context(), domain.DigestMember{Identity: id, Topic: "t", Channel: "email",
-		Shard: domain.ShardFor(id, e.Config.WithDefaults().Shards), NotificationID: pending.NotificationID}, time.Hour, 100); err != nil {
+		Shard: domain.ShardFor(id, e.Config.WithDefaults().Shards), NotificationID: pending.NotificationID, NotificationCreatedAt: notifytest.Epoch}, time.Hour, 100); err != nil {
 		t.Fatal(err)
 	}
 	send(t, e, other, "o1") // someone else's, which must come through untouched

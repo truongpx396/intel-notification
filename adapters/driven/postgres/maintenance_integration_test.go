@@ -266,7 +266,7 @@ func TestRehomeShards(t *testing.T) {
 	for shard := range domain.Shard(16) {
 		e.enqueue(row{id: id, notification: nid, shard: shard, channel: "c" + string(rune('a'+shard))})
 	}
-	if _, err := e.s.AppendDigest(t.Context(), domain.DigestMember{Identity: id, Topic: "t",
+	if _, err := e.s.AppendDigest(t.Context(), domain.DigestMember{Identity: id, Topic: "t", NotificationCreatedAt: fixtureDay,
 		Channel: "email", Shard: 12, NotificationID: nid}, time.Hour, 10); err != nil {
 		t.Fatal(err)
 	}

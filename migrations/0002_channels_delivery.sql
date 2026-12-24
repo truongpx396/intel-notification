@@ -115,12 +115,15 @@ CREATE TABLE digest_buffer (
     -- The notifications folded into this digest, oldest first. Bounded by
     -- DigestMax, so appending never rewrites an unbounded array.
     member_ids      uuid[]      NOT NULL DEFAULT '{}',
+    -- Each member's created_at, in the same order: the inbox is partitioned by it, so
+    -- reading the members by (id, created_at) opens only the months they are in.
+    member_created_at timestamptz[] NOT NULL DEFAULT '{}',
     member_count    int         NOT NULL DEFAULT 0,
     opened_at       timestamptz NOT NULL DEFAULT now(),
     flush_at        timestamptz NOT NULL,
     sealed_at       timestamptz,
     flushed_at      timestamptz,
-    CHECK (member_count = cardinality(member_ids)),
+    CHECK (member_count = cardinality(member_ids) AND member_count = cardinality(member_created_at)),
     CHECK (flushed_at IS NULL OR sealed_at IS NOT NULL)
 );
 

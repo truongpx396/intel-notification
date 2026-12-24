@@ -300,9 +300,9 @@ func announceStmt() stmt { return stmt{"announce the work", announceSQL, []any{d
 // appendDigests folds a notification into the windows of the channels that digest it. The scope
 // must already be id's.
 func appendDigests(ctx context.Context, tx pgx.Tx, id domain.Identity, n domain.Notification,
-	plan domain.DeliveryPlan, nid string, channels []domain.ChannelKind) error {
+	plan domain.DeliveryPlan, nid string, createdAt time.Time, channels []domain.ChannelKind) error {
 	for _, ch := range channels {
-		m := domain.DigestMember{Identity: id, Topic: n.Topic, Channel: ch, Shard: plan.Shard, NotificationID: nid}
+		m := domain.DigestMember{Identity: id, Topic: n.Topic, Channel: ch, Shard: plan.Shard, NotificationID: nid, NotificationCreatedAt: createdAt}
 		if _, err := appendDigest(ctx, tx, m, plan.DigestWindow, plan.DigestMax); err != nil {
 			return fmt.Errorf("digest append on %s: %w", ch, err)
 		}
@@ -326,7 +326,7 @@ func (s *Store) persistApplied(ctx context.Context, tx pgx.Tx, id domain.Identit
 			return domain.Receipt{}, fmt.Errorf("persist: %s: %w", w.what, err)
 		}
 	}
-	if err := appendDigests(ctx, tx, id, n, plan, nid, digested); err != nil {
+	if err := appendDigests(ctx, tx, id, n, plan, nid, now, digested); err != nil {
 		return domain.Receipt{}, fmt.Errorf("persist: %w", err)
 	}
 
@@ -401,7 +401,7 @@ func (s *Store) persistPage(ctx context.Context, tx pgx.Tx, page []pageWrite) (i
 		}
 	}
 	for i, w := range page {
-		if err := appendDigests(ctx, tx, w.id, w.n, w.plan, nids[i], digested[i]); err != nil {
+		if err := appendDigests(ctx, tx, w.id, w.n, w.plan, nids[i], now, digested[i]); err != nil {
 			return 0, fmt.Errorf("item %d: %w", i, err)
 		}
 	}

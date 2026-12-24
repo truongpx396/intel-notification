@@ -305,6 +305,13 @@ BEGIN
     EXCEPTION WHEN check_violation THEN
         RAISE NOTICE 'PASS: member_count always equals the members held';
     END;
+    BEGIN
+        UPDATE digest_buffer SET member_ids = member_ids || gen_random_uuid(), member_count = member_count + 1
+         WHERE id = open_window;
+        RAISE EXCEPTION 'FAIL: a member was held without its month';
+    EXCEPTION WHEN check_violation THEN
+        RAISE NOTICE 'PASS: every member is held with its created_at';
+    END;
     -- A window is flushed once, and only after it stops taking members: flushing an
     -- open one would enqueue a digest that misses the notifications still to arrive.
     BEGIN

@@ -26,17 +26,17 @@ SELECT canceled_at IS NOT NULL,` + notificationColumns + `
 // loadWindowSQL reads a digest window's members, and only for the identity the claim
 // names: the window table is not row-level scoped, so the identity is in the predicate.
 const loadWindowSQL = `
-SELECT member_ids::text[] FROM digest_buffer
+SELECT member_ids::text[], member_created_at FROM digest_buffer
  WHERE id = $1::uuid AND realm = $2 AND tenant_kind = $3 AND tenant_id = $4
    AND recipient_kind = $5 AND recipient_id = $6`
 
 // loadMembersSQL reads the members that have not been canceled, in the order they
-// joined the window. Under the scope, so a member id that is not the recipient's
-// reads as absent.
+// joined the window. Each is named by (id, created_at), so only the months they are in
+// are read. Under the scope, so a member id that is not the recipient's reads as absent.
 const loadMembersSQL = `
 SELECT` + notificationColumns + `
-  FROM unnest($1::uuid[]) WITH ORDINALITY AS m(id, pos)
-  JOIN notifications n ON n.id = m.id
+  FROM unnest($1::uuid[], $2::timestamptz[]) WITH ORDINALITY AS m(id, at, pos)
+  JOIN notifications n ON n.id = m.id AND n.created_at = m.at
  WHERE n.canceled_at IS NULL
  ORDER BY m.pos`
 
@@ -96,15 +96,18 @@ func loadNotification(ctx context.Context, tx pgx.Tx, id domain.Identity, nid st
 }
 
 func loadDigest(ctx context.Context, tx pgx.Tx, id domain.Identity, window string) ([]domain.Notification, bool, error) {
-	var ids []string
-	err := tx.QueryRow(ctx, loadWindowSQL, append([]any{window}, identityArgs(id)...)...).Scan(&ids)
+	var (
+		ids []string
+		ats []time.Time
+	)
+	err := tx.QueryRow(ctx, loadWindowSQL, append([]any{window}, identityArgs(id)...)...).Scan(&ids, &ats)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, true, nil
 	}
 	if err != nil {
 		return nil, false, err
 	}
-	rows, err := tx.Query(ctx, loadMembersSQL, ids)
+	rows, err := tx.Query(ctx, loadMembersSQL, ids, ats)
 	if err != nil {
 		return nil, false, err
 	}

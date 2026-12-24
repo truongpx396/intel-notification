@@ -140,6 +140,8 @@ type DigestMember struct {
 	Channel        ChannelKind
 	Shard          Shard
 	NotificationID string
+	// NotificationCreatedAt is the inbox row's created_at, which with the id is where the row is.
+	NotificationCreatedAt time.Time
 }
 
 // PoisonMessage is a message the bus ingest could not turn into a notification and will not try again: it
