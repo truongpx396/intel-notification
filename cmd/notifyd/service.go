@@ -581,8 +581,15 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, topics *cache.
 	httpDeps.Webhooks = webhooks
 	streams, endStreams := context.WithCancel(context.WithoutCancel(ctx))
 	s.closers = append(s.closers, endStreams)
-	handler, err := httpapi.New(httpDeps, httpapi.WithErrorHandler(fault("http")), httpapi.WithMetrics(metrics), httpapi.WithStreamsUntil(streams),
-		httpapi.WithAccessLog(log), httpapi.WithStreamLimits(cfg.MaxStreams, cfg.MaxStreamsPerRecipient))
+	httpOpts := []httpapi.Option{
+		httpapi.WithErrorHandler(fault("http")), httpapi.WithMetrics(metrics), httpapi.WithStreamsUntil(streams),
+		httpapi.WithAccessLog(log), httpapi.WithStreamLimits(cfg.MaxStreams, cfg.MaxStreamsPerRecipient),
+	}
+	if cfg.AdminUI {
+		log.Warn("the admin page is served at /admin/ui/: whoever signs in with an operator token can message and erase this realm's users, so keep /admin off the public internet (docs/security.md)")
+		httpOpts = append(httpOpts, httpapi.WithAdminUI())
+	}
+	handler, err := httpapi.New(httpDeps, httpOpts...)
 	if err != nil {
 		return fmt.Errorf("build the REST surface: %w", err)
 	}

@@ -77,6 +77,11 @@ filter. A route whose dependency is absent is not registered, so it is a `404`. 
 served when the surface is given both an operator credential and a `Catalog` (T048); the realm of an administrative
 call is its operator token's, and a body or a query that names one is refused.
 
+`GET /admin/ui/` is the admin page ([D71](../design-decisions.md#d71)): static files with no data and no credential,
+served only when the service is asked to (`NOTIFY_ADMIN_UI`, or `WithAdminUI` in a host that mounts the surface). It
+has no route of its own: it calls the routes above with the operator token its user types, so it can do what that
+token can and no more. It is served with a content security policy that runs only its own files.
+
 ## Health
 
 | Method | Path | Purpose | Notes |

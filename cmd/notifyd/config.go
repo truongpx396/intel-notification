@@ -255,6 +255,10 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 
 	c.OperatorTokens = parseRealmRefs(str("NOTIFY_OPERATOR_TOKENS", ""), c.Bindings.Realms(), func(msg string) { bad("NOTIFY_OPERATOR_TOKENS", "%s", msg) })
+	c.AdminUI = flag("NOTIFY_ADMIN_UI")
+	if c.AdminUI && len(c.OperatorTokens) == 0 {
+		bad("NOTIFY_ADMIN_UI", "the admin page signs in with an operator token, and NOTIFY_OPERATOR_TOKENS names none")
+	}
 	c.ResendWebhookSecrets = parseRealmRefs(str("NOTIFY_RESEND_WEBHOOK_SECRETS", ""), c.Bindings.Realms(), func(msg string) { bad("NOTIFY_RESEND_WEBHOOK_SECRETS", "%s", msg) })
 	c.ShutdownGrace = e.ClaimLease
 	if c.ShutdownGrace == 0 {

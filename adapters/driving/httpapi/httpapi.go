@@ -175,6 +175,17 @@ func New(d Deps, opts ...Option) (http.Handler, error) {
 	for _, o := range opts {
 		o(s)
 	}
+	if s.adminUI {
+		if d.Operator == nil {
+			missing = append(missing, "Operator (the admin page signs in with an operator token)")
+		}
+		if d.Reads == nil {
+			missing = append(missing, "Reads (the admin page shows what they return)")
+		}
+		if len(missing) > 0 {
+			return nil, fmt.Errorf("httpapi: needs Deps.%v", missing)
+		}
+	}
 
 	mux := http.NewServeMux()
 	// Recipient routes.
@@ -210,6 +221,9 @@ func New(d Deps, opts ...Option) (http.Handler, error) {
 			mux.HandleFunc("GET /admin/recipients/notifications", s.operator(s.recipientHistory))
 			mux.HandleFunc("GET /admin/catalog", s.operator(s.listing))
 		}
+	}
+	if s.adminUI {
+		s.consoleRoutes(mux)
 	}
 	if len(d.Webhooks) > 0 {
 		mux.HandleFunc("POST /webhooks/{channel}/{provider}", s.webhook)

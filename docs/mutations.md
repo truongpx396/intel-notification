@@ -2026,6 +2026,28 @@ by restoring the stub (`retire-stub`), because the tests were written while Dock
 | 2026-12-25 | T044b | Only the first page counts | counted on every page | Killed by `TestTheDeadLetterListPassesItsFiltersAndCountsOnTheFirstPageOnly` | `a later page counted again` |
 | 2026-12-25 | T044b | A history is of one recipient named in full | the surface's completeness check made unreachable | Killed by `TestAHistoryOfNoOneInParticularIsRefused` | `= 200, want 422` |
 | 2026-12-25 | T044b | A read needs the operator's credential | a route registered without it | Killed by `TestOperatorRoutesAreClosedToEveryoneButAnOperator` | `status 200, want 401 and empty` |
+| 2026-12-25 | T044c | Nothing may frame the admin page ([D71](../specs/001-notification-core/design-decisions.md#d71)) | `frame-ancestors` dropped from the policy | Killed by `TestTheAdminPageIsServedWithHeadersThatKeepItToItself` | the policy lacks `frame-ancestors 'none'` |
+| 2026-12-25 | T044c | No inline script runs on it | `'unsafe-inline'` added to `script-src` | Killed by `TestTheAdminPageIsServedWithHeadersThatKeepItToItself` | the policy allows something unsafe |
+| 2026-12-25 | T044c | A file is not sniffed into another type | `X-Content-Type-Options` emptied | Killed by `TestTheAdminPageIsServedWithHeadersThatKeepItToItself` | the headers lack `nosniff` |
+| 2026-12-25 | T044c | No address of the page is sent elsewhere | `Referrer-Policy` → `origin` | Killed by `TestTheAdminPageIsServedWithHeadersThatKeepItToItself` | the headers lack `no-referrer` |
+| 2026-12-25 | T044c | The redirect survives a proxy prefix | an absolute redirect | Killed by `TestTheAdminPageIsServedWithHeadersThatKeepItToItself` | `GET /admin/ui = 301 to "/admin/ui/"`, want `ui/` |
+| 2026-12-25 | T044c | No admin page unless asked for | the routes registered always | Killed by `TestWithoutTheOptionThereIsNoAdminPage` | `GET /admin/ui = 301, want 404` |
+| 2026-12-25 | T044c | The page needs the reads it shows | the missing reads noticed only when there is no operator either | Killed by `TestTheAdminPageNeedsAnOperatorAndItsReads` | `no reads: New = <nil>` |
+| 2026-12-25 | T044c | The page needs an operator to sign in | the missing operator noticed only when reads are present | Killed by `TestTheAdminPageNeedsAnOperatorAndItsReads` | the error does not name `Operator` |
+| 2026-12-25 | T044c | What the service returns is never markup | text appended with `insertAdjacentHTML` | Killed by `TestTheAdminPageNeverWritesWhatItIsToldAsMarkup` | `dom.js uses insertAdjacentHTML` |
+| 2026-12-25 | T044c | The token stays in its tab | `sessionStorage` → `localStorage` | Killed by `TestTheAdminPageNeverWritesWhatItIsToldAsMarkup` | `app.js uses localStorage` |
+| 2026-12-25 | T044c | The page is off unless asked for by name | on wherever an operator token is set | **SURVIVED** `TestTheAdminPageIsOffUnlessAskedForAndNeedsAnOperator`: its off case set no operator token | — |
+| 2026-12-25 | T044c | The same, with the off case given a token | on wherever an operator token is set | Killed by `TestTheAdminPageIsOffUnlessAskedForAndNeedsAnOperator` | `AdminUI = true, <nil>: want it off` |
+| 2026-12-25 | T044c | A page nobody can sign in to is refused at start | the operator-token check never true | Killed by `TestTheAdminPageIsOffUnlessAskedForAndNeedsAnOperator` | `err = <nil>, want it refused by name` |
+| 2026-12-25 | T044c | The service serves the page it was asked for | the option not passed to the surface | Killed by `TestTheServiceServesTheAdminPageOnlyWhenAskedTo` | `GET /admin/ui/ = 404, want 200` |
+| 2026-12-25 | T044c | Replay replays | the call to the replay route removed | Killed by `a delivery that failed is listed, and replayed from the page` | the row is still listed |
+| 2026-12-25 | T044c | Every selected failure is replayed | only the first of the chosen is | Killed by `selected failures are replayed together` | the toast does not say 2 |
+| 2026-12-25 | T044c | Nothing is broadcast until it is confirmed | the answer of the review dialog ignored | Killed by `a broadcast sent from the page reaches the recipient` | 2 sends, want 1 |
+| 2026-12-25 | T044c | A producer's title is shown as text | text appended with `insertAdjacentHTML` | Killed by `a broadcast sent from the page reaches the recipient` | the title is not in the card as written |
+| 2026-12-25 | T044c | A lock set on the page is saved | `locked: !locked` → `locked: false` | Killed by `a tenant default set on the page is kept` | the lock is not pressed after a reload |
+| 2026-12-25 | T044c | One tenant's unsaved edits cannot be saved while another loads | the edits and their Save kept during the load | Killed by `loading another tenant asks before dropping edits` | `Save changes` is still shown |
+| 2026-12-25 | T044c | Signing out forgets the token | the stored token not removed | Killed by `only an operator token signs in` | a reload is signed in |
+| 2026-12-25 | T044c | A service that is away does not sign the operator out | any failure on reload treated as a refusal | Killed by `a service that cannot be reached on reload` | no `Try again` to press |
 
 **Stage 11 (T048–T052), how the rows above were made.** Each row was run: the change was made to the committed file, the
 named suite run, the failure read, and the file restored. A row marked **SURVIVED** is a gap that was found and closed (and has a

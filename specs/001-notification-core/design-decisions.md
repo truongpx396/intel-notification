@@ -1998,6 +1998,31 @@ Held by the tests of `adapters/driven/postgres/operator_integration_test.go`, wh
 another recipient's rows to see them absent, `TestAParameterAReadDoesNotTakeIsRefused` and
 `TestOperatorRoutesAreClosedToEveryoneButAnOperator`.
 
+## D71 — The service ships an admin page, and it can do nothing its operator token cannot · *from building*
+
+**Decision.** `notifyd` serves a page at `/admin/ui/` when it is asked to (`NOTIFY_ADMIN_UI`; a library host that
+mounts `httpapi` uses `WithAdminUI`). It is static files built into the binary, with no build step and no third-party
+script. It holds no data and no credential and has no route of its own: it calls the operator routes with a token its
+user types, kept in that tab's session storage. What it shows was written by others, so its scripts write text and
+never markup, and its headers let the browser run only the files served with it. Off unless asked for, and refused at
+start without an operator token.
+
+**Alternative.** A separate admin application with its own sign-in that keeps the operator token on a server. A large
+deployment may well build one, over the same routes; shipping it means a second service to run, a second way to
+authenticate and a second place for the realm rules to be right. Or no page.
+
+**What goes wrong without it.** Replaying a failed delivery, or answering "did they get it?", takes a hand-written
+request with the operator token pasted into a shell and its history, and ids copied from one answer into the next.
+And a page that did render a title as markup would run a producer's script beside that token.
+
+**What it costs.** The token is in a browser: a browser extension, or anyone at an unlocked screen, can do what it
+can, which includes messaging the realm's users and, through the API, erasing them. Text-only rendering and the
+content security policy close injection, not those. Put `/admin` on a private network or behind an SSO proxy. A token
+names a realm and not a person, so nothing records who pressed a button. And it is one more surface to keep.
+
+Held by `adapters/driving/httpapi/console_test.go`, `e2e/tests/console.browser.spec.ts`,
+`TestTheAdminPageIsOffUnlessAskedForAndNeedsAnOperator` and `TestTheServiceServesTheAdminPageOnlyWhenAskedTo`.
+
 ## Open decisions
 
 

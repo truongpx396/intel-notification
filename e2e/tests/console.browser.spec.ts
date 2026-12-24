@@ -31,7 +31,7 @@ async function signIn(page: Page): Promise<void> {
 }
 
 async function open(page: Page, name: string): Promise<void> {
-  await page.getByRole('link', { name: new RegExp(name) }).click();
+  await page.getByRole('navigation').getByRole('link', { name: new RegExp(name) }).click();
   await expect(page.getByRole('heading', { level: 1 })).toHaveText(name);
 }
 
@@ -74,15 +74,23 @@ test('a broadcast sent from the page reaches the recipient, and their history sa
   const title = '<img src=x onerror="window.__ran = true">';
   await page.getByLabel('Title').fill(title);
   await page.getByLabel('Data (JSON)').fill('{"label": "from the admin page"}');
+  let sent = 0;
+  page.on('request', (r) => {
+    if (r.method() === 'POST' && r.url().endsWith('/admin/notifications/broadcast')) sent += 1;
+  });
+  await page.getByRole('button', { name: 'Review and send' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click();
   await page.getByRole('button', { name: 'Review and send' }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Send broadcast' }).click();
   await expect(page.getByTestId('receipt')).toContainText('Accepted');
+  expect(sent).toBe(1); // the one that was confirmed
 
   await open(page, 'Find a recipient');
   await expect(async () => {
     await lookUp(page, tenant, who.recipient);
     const card = page.getByRole('article').first();
     await expect(card).toContainText('ingestion_complete', { timeout: 1000 });
+    await expect(card).toContainText(title, { timeout: 1000 });
     await expect(card.locator('[data-channel="in_app"]')).toContainText('Delivered', { timeout: 1000 });
   }).toPass({ timeout: 20_000 });
   expect(await page.evaluate(() => (window as unknown as { __ran?: boolean }).__ran)).toBeUndefined();
@@ -113,7 +121,7 @@ test('a delivery that failed is listed, and replayed from the page', async ({ pa
   await expect(row).toContainText(who.recipient.id);
   await expect(page.locator('tbody tr')).toHaveCount(1);
 
-  await row.getByText('report_ready').click();
+  await row.getByRole('button', { name: 'report_ready' }).click();
   const details = page.getByRole('dialog');
   await expect(details).toContainText('no template');
   await details.getByRole('button', { name: 'Close' }).click();
@@ -153,4 +161,70 @@ test('a tenant default set on the page is kept, and binds the recipient', async 
 
   const prefs = (await (await new Inbox(request, who).preferences()).json()) as Array<{ topic: string; channel: string; enabled: boolean; locked: boolean }>;
   expect(prefs.find((p) => p.topic === 'ingestion_complete' && p.channel === 'in_app')).toMatchObject({ enabled: false, locked: true });
+});
+
+test('selected failures are replayed together', async ({ page, request, recipients }) => {
+  const tenant = recipients.tenant();
+  const two = [recipients.in(tenant, 'u1'), recipients.in(tenant, 'u2')];
+  for (const who of two) await putAddresses(request, who, 'email', [`${who.recipient.id}@example.test`]);
+  await notify(request, tenant, two.map((w) => w.recipient), 'report_ready', recipients.idemKey('reports'));
+
+  let ids: string[] = [];
+  await expect(async () => {
+    const res = await request.get(`/admin/notifications/dead-letters?tenant_kind=${tenant.kind}&tenant_id=${tenant.id}`, { headers: authorization });
+    ids = ((await res.json()) as { items: Array<{ id: string }> }).items.map((d) => d.id);
+    expect(ids).toHaveLength(2);
+  }).toPass({ timeout: 20_000 });
+
+  await signIn(page);
+  await page.getByLabel('Tenant kind').fill(tenant.kind);
+  await page.getByLabel('Tenant ID').fill(tenant.id);
+  await page.getByRole('button', { name: 'Apply filters' }).click();
+  await expect(page.locator('tbody tr')).toHaveCount(2);
+  await page.getByRole('checkbox', { name: 'Select all listed' }).check();
+  await page.getByRole('button', { name: 'Replay selected' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Replay', exact: true }).click();
+  await expect(page.getByRole('status')).toContainText('2 deliveries queued again');
+  for (const id of ids) await expect(page.locator(`tr[data-id="${id}"]`)).toHaveCount(0);
+});
+
+test('loading another tenant asks before dropping edits, and takes their Save away', async ({ page, recipients }) => {
+  const first = recipients.tenant('a');
+  const second = recipients.tenant('b');
+  await signIn(page);
+  await open(page, 'Tenant defaults');
+  await page.getByLabel('Tenant kind').fill(first.kind);
+  await page.getByLabel('Tenant ID').fill(first.id);
+  await page.getByRole('button', { name: 'Load' }).click();
+  await page.getByLabel('ingestion_complete on in_app', { exact: true }).selectOption('off');
+  const save = page.getByRole('button', { name: 'Save changes' });
+  await expect(save).toBeVisible();
+
+  // The second tenant's answer is held back, which is when a Save left on screen would write to the wrong one.
+  let release = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route(`**/admin/tenants/${second.kind}/${second.id}/preferences`, async (route) => {
+    await held;
+    await route.continue();
+  });
+  await page.getByLabel('Tenant ID').fill(second.id);
+  await page.getByRole('button', { name: 'Load' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click();
+  await expect(save).toBeVisible(); // kept: the first tenant is still on screen
+
+  await page.getByRole('button', { name: 'Load' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Discard' }).click();
+  await expect(save).toBeHidden();
+  release();
+  await expect(page.getByLabel('ingestion_complete on in_app', { exact: true })).toHaveValue('default');
+});
+
+test('a service that cannot be reached on reload does not sign the operator out', async ({ page }) => {
+  await signIn(page);
+  await page.route('**/admin/catalog', (route) => route.abort());
+  await page.reload();
+  await expect(page.getByRole('alert')).toContainText('Could not reach');
+  await page.unroute('**/admin/catalog');
+  await page.getByRole('button', { name: 'Try again' }).click();
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Failed deliveries');
 });

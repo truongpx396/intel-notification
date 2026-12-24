@@ -9,7 +9,7 @@ adopted either as a library or as a gRPC/REST service. **The specification is th
 implementation is partway through it.** [ROADMAP.md](ROADMAP.md) says what is built, designed or absent, and
 [specs/001-notification-core/tasks.md](specs/001-notification-core/tasks.md) is the build order. Do not
 trust README snippets about the one-call `New`: it describes an intended API and does not exist yet. Service mode
-(`cmd/notifyd`) is built; two e2e specs and a few operator reads wait on their ports (see ROADMAP).
+(`cmd/notifyd`) is built, with an optional admin page (`adapters/driving/httpapi/console`, D71).
 
 Where code and spec disagree, one of them is a bug and the spec says which. Order of authority:
 [constitution](.specify/memory/constitution.md) → `specs/*/contracts/` → `spec.md` →

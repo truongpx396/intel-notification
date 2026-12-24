@@ -167,7 +167,11 @@ Reflection is off.
 
 ### Dead letters appearing
 
-1. **Group by reason:** `SELECT reason, channel, count(*) FROM dead_letters WHERE replayed_at IS NULL GROUP BY 1, 2`.
+With the admin page on (`NOTIFY_ADMIN_UI`), **Failed deliveries** shows the steps below: the counts by reason and
+channel, each failure with its error, and Replay. Without it:
+
+1. **Group by reason:** `GET /admin/notifications/dead-letters` answers with `counts` on its first page, or
+   `SELECT reason, channel, count(*) FROM dead_letters WHERE replayed_at IS NULL GROUP BY 1, 2`.
    - `max_attempts` — the failure outlived the retry budget. Read `last_error`; consider whether
      `MaxAttempts` or `BackoffCeiling` should be larger for that channel.
    - `rejected` — the provider permanently refused the message: a malformed template, an invalid

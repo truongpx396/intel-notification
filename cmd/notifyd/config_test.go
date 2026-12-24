@@ -378,7 +378,10 @@ func TestTheLogLevelIsConfigurable(t *testing.T) {
 
 func TestTheAdminPageIsOffUnlessAskedForAndNeedsAnOperator(t *testing.T) {
 	t.Parallel()
-	off, err := LoadConfig(env(good()))
+	// An operator token alone does not turn it on: the page is asked for by name.
+	operated := good()
+	operated["NOTIFY_OPERATOR_TOKENS"] = "env:T"
+	off, err := LoadConfig(env(operated))
 	if err != nil || off.AdminUI {
 		t.Fatalf("AdminUI = %v, %v: want it off unless asked for", off.AdminUI, err)
 	}
