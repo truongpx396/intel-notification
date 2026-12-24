@@ -36,6 +36,7 @@ type loopQueue struct {
 	script   func(pass int, shard domain.Shard) ([]domain.Claim, error)
 	onClaim  func()
 	finished []domain.Finish
+	retried  []string // each retry's last error
 }
 
 type loopCall struct {
@@ -62,6 +63,13 @@ func (q *loopQueue) Finish(_ context.Context, _ domain.Claim, f domain.Finish) (
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.finished = append(q.finished, f)
+	return true, nil
+}
+
+func (q *loopQueue) Retry(_ context.Context, _ domain.Claim, _ time.Time, lastError string) (bool, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.retried = append(q.retried, lastError)
 	return true, nil
 }
 
