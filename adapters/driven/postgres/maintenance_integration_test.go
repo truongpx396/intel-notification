@@ -5,6 +5,7 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -1045,5 +1046,27 @@ func TestDatabaseConditionsCountsTheWALAndTheCheckpointsItsWritesCause(t *testin
 				before.CheckpointsRequested)
 		case <-time.After(50 * time.Millisecond):
 		}
+	}
+}
+
+// R-02: the queue's depth is read per shard with the conditions, for the gauge an operator
+// watches a backlog by. A shard with nothing waiting is absent.
+func TestDatabaseConditionsReadsTheQueueDepthPerShard(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	for _, shard := range []int{4, 4, 1} {
+		if _, err := e.db.Admin.Exec(t.Context(), `
+INSERT INTO notification_outbox (digest_id, realm, tenant_kind, tenant_id, recipient_kind, recipient_id, topic, channel, shard)
+VALUES (gen_random_uuid(), 'aisat', 'workspace', 'w1', 'user', 'u1', 't', 'email', $1)`, shard); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := e.storeWith().DatabaseConditions(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[domain.Shard]int64{1: 1, 4: 2}
+	if !maps.Equal(c.QueueDepth, want) {
+		t.Fatalf("QueueDepth = %v, want %v", c.QueueDepth, want)
 	}
 }
