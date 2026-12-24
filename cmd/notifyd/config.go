@@ -157,6 +157,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 	c.ProviderRefresh = time.Minute
 	dur("NOTIFY_PROVIDER_REFRESH", &c.ProviderRefresh)
+	if c.ProviderRefresh <= 0 {
+		bad("NOTIFY_PROVIDER_REFRESH", "must be positive")
+	}
 	c.AllowInsecureHTTP = flag("NOTIFY_ALLOW_INSECURE_HTTP")
 	c.DirectoryTLS = !flag("NOTIFY_DIRECTORY_INSECURE")
 	c.AllowPrivilegedRole = flag("NOTIFY_ALLOW_PRIVILEGED_DB_ROLE")
