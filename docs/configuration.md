@@ -23,7 +23,7 @@ settings, listed separately below.
 | `BackoffCeiling` | `1h` | Cap on the computed interval. Actual delay is uniform in `[0, computed]`, floored by a provider's `Retry-After` ([D10](../specs/001-notification-core/design-decisions.md#d10)) |
 | `IdempotencyWindow` | `168h` (7d) | How long a key guards replays. Minimum 24h. Drives the size of `notify_idem` ([D21](../specs/001-notification-core/design-decisions.md#d21)) |
 | `PreCheckTTL` | `24h` | Redis pre-check entry lifetime; must not exceed `IdempotencyWindow` ([D18](../specs/001-notification-core/design-decisions.md#d18)) |
-| `RetentionWindow` | `2160h` (90d) | Inbox partitions older than this are retired — **read and unread** ([D33](../specs/001-notification-core/design-decisions.md#d33)) |
+| `RetentionWindow` | `2160h` (90d) | Inbox partitions older than this are retired — **read and unread** ([D33](../specs/001-notification-core/design-decisions.md#d33)). At least 30d |
 | `DeliveryLogRetention` | `720h` (30d) | Delivery history. Bounce callbacks after this cannot be correlated |
 | `DeadLetterRetention` | `720h` (30d) | Independent of the inbox window ([D8](../specs/001-notification-core/design-decisions.md#d8)) |
 | `DigestMax` | `100` | Members per digest; a larger burst yields more digests, never an unbounded one ([D4](../specs/001-notification-core/design-decisions.md#d4)) |
@@ -47,9 +47,12 @@ Because zero means "default", the count rules below only ever reject a negative 
 
 - an empty or malformed `Realm` (library mode); an empty `StoreDSN` or `RedisURL`
 - `Shards`, `ClaimBatch`, `DispatchConcurrency`, `MaxAttempts`, `DigestMax`, `UnreadCap` or `MaxInlineRecipients` below 1
-- `ClaimLease` or `PollInterval` not positive
-- `BackoffCeiling < BackoffBase`
+- any duration that is not positive
+- `BackoffCeiling < BackoffBase`, or `BackoffCeiling > IdempotencyWindow`
 - `IdempotencyWindow < 24h`, or `PreCheckTTL > IdempotencyWindow`
+- `RetentionWindow < 720h` (30d), and any of the three retention windows shorter than `IdempotencyWindow`
+  ([D67](../specs/001-notification-core/design-decisions.md#d67)). The retention job drops whole past months, so a
+  window typed in the wrong unit (`90h` for 90 days) deletes on its next pass
 
 ## Environment mapping (service mode)
 

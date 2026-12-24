@@ -1944,6 +1944,12 @@ by restoring the stub (`retire-stub`), because the tests were written while Dock
 | 2026-12-24 | R-21 | what was committed while nothing listened is looked for at once | no wake on listening again | Killed by `TestALostListenerIsAskedForAgain` | `dispatcher_listen_test.go`: no pass at the instant it listened again |
 | 2026-12-24 | R-21 | the session ends with `Run`, a worker's death included | the session's context is not cancelled when `Run` ends | SURVIVED the first run: every other way `Run` ends cancels the parent context | led to `TestTheListeningSessionEndsWhenAWorkerDies` |
 | 2026-12-24 | R-21 | the session ends with `Run`, a worker's death included | the same, with that test | Killed by `TestTheListeningSessionEndsWhenAWorkerDies` | `dispatcher_listen_test.go`: the session's context is still live after Run ended |
+| 2026-12-24 | R-22 | no duration is negative | `RetentionWindow` left out of the positive check | Killed by `TestConfigValidate` | `config_test.go`: Validate blamed [], want [RetentionWindow]: the cutoff would be in the future |
+| 2026-12-24 | R-22 | the inbox is kept at least a month | its floor is the idempotency window alone | Killed by `TestConfigValidate` | Validate blamed [], want [RetentionWindow]: an inbox kept for days is a typing error that deletes |
+| 2026-12-24 | R-22 | the inbox keeps what a key still guards | its floor is a month alone | Killed by `TestConfigValidate` | Validate blamed [], want [RetentionWindow]: a replay answers with a notification that must still be there |
+| 2026-12-24 | R-22 | the delivery history keeps what a key still guards | no floor for `DeliveryLogRetention` | Killed by `TestConfigValidate` | Validate blamed [], want [DeliveryLogRetention] |
+| 2026-12-24 | R-22 | a dead letter is kept while its key guards it | no floor for `DeadLetterRetention` | Killed by `TestConfigValidate` | Validate blamed [], want [DeadLetterRetention] |
+| 2026-12-24 | R-22 | a retry comes while its key still guards | no ceiling on `BackoffCeiling` | Killed by `TestConfigValidate` | Validate blamed [], want [BackoffCeiling] |
 
 **Stage 11 (T048–T052), how the rows above were made.** Each row was run: the change was made to the committed file, the
 named suite run, the failure read, and the file restored. A row marked **SURVIVED** is a gap that was found and closed (and has a

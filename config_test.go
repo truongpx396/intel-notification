@@ -130,7 +130,11 @@ func TestConfigValidate(t *testing.T) {
 
 		{"BackoffBase below zero", func() Config { c := validConfig(); c.BackoffBase = -time.Second; return c }, []string{"BackoffBase"}, ""},
 		{"both backoffs below zero",
-			func() Config { c := validConfig(); c.BackoffBase, c.BackoffCeiling = -2*time.Second, -time.Second; return c },
+			func() Config {
+				c := validConfig()
+				c.BackoffBase, c.BackoffCeiling = -2*time.Second, -time.Second
+				return c
+			},
 			[]string{"BackoffBase", "BackoffCeiling"}, "a ceiling above a negative base is still no interval"},
 		{"PreCheckTTL below zero", func() Config { c := validConfig(); c.PreCheckTTL = -time.Second; return c }, []string{"PreCheckTTL"}, ""},
 

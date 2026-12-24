@@ -16,7 +16,7 @@ Four kinds of entry carry a tag:
 - **measured** comes from running the system rather than reading it: D38, and the amendments marked on
   D19 and D20. Each states what was run and what was not.
 - **built** comes from implementing a stage and finding the specification silent where the code had to
-  choose: D39–D66. Each names the test that holds the choice, so a later reader can tell what was
+  choose: D39–D67. Each names the test that holds the choice, so a later reader can tell what was
   decided from what merely happened.
 
 Every entry that claims a property names the test that asserts it: a schema test (`TEST n` in
@@ -1904,6 +1904,23 @@ topic made essential is honoured there that much later; so is a template activat
 Held by `TestTheTopicCacheRunsTheRegistryContract` and the tests beside it, `TestTheRendererKeepsTheActiveVersionForItsTTL`,
 `TestTemplatesWithATTLRunTheRendererContract`, `TestATopicChangedThroughTheServiceIsSeenAtOnce` and
 `TestADeliveryCarriesWhetherItsTopicIsEssential`.
+
+## D67 — Retention has a floor, and no duration is negative · *review*
+
+**Decision.** `Config.Validate` refuses a duration that is not positive, a `RetentionWindow` under 30 days, any
+retention window shorter than `IdempotencyWindow`, and a `BackoffCeiling` over it.
+
+**Alternative.** Accept any duration and let the operator mean it.
+
+**What goes wrong without it.** The retention job drops every partition that is wholly older than `now` less the
+window. With `-90d` the cutoff is in the future and every past month of the inbox, the delivery history and the
+dead letters goes on the next pass; `90h` typed for 90 days does nearly the same. A window shorter than the
+idempotency window also lets a replay answer with a notification that has been retired.
+
+**What it costs.** A deployment that set a retention under a month on purpose is refused at start. Partitions are
+months, so such a window never kept less than a month anyway.
+
+Held by `TestConfigValidate`.
 
 ## Open decisions
 

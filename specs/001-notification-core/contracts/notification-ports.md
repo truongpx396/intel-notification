@@ -1581,9 +1581,10 @@ func (c Config) WithDefaults() Config
 
 // Validate checks the EFFECTIVE config (defaults applied to a copy) and returns every
 // problem at once, as a *ConfigError that names each field at fault. It rejects: an empty or malformed Realm (library mode); empty
-// StoreDSN or RedisURL; Shards, ClaimBatch, MaxAttempts, DigestMax, UnreadCap or
-// MaxInlineRecipients < 1; ClaimLease or PollInterval <= 0; BackoffCeiling <
-// BackoffBase; IdempotencyWindow < 24h; PreCheckTTL > IdempotencyWindow.
+// StoreDSN or RedisURL; Shards, ClaimBatch, DispatchConcurrency, MaxAttempts, DigestMax, UnreadCap or
+// MaxInlineRecipients < 1; a duration <= 0; BackoffCeiling < BackoffBase or > IdempotencyWindow;
+// IdempotencyWindow < 24h; PreCheckTTL > IdempotencyWindow; RetentionWindow < 30d or < IdempotencyWindow;
+// DeliveryLogRetention or DeadLetterRetention < IdempotencyWindow (D67).
 func (c Config) Validate() error
 ```
 
