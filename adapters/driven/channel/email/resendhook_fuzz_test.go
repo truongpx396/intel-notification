@@ -26,6 +26,8 @@ func FuzzResendVerify(f *testing.F) {
 	f.Add(svixID, svixTimestamp, svixSignature, []byte(svixBody))
 	f.Add(svixID, svixTimestamp, "v2,x v1, "+svixSignature, []byte(svixBody))
 	f.Add(svixID, svixTimestamp, "v1,!!!", []byte(svixBody))
+	f.Add(svixID, svixTimestamp, "v1,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", []byte(svixBody))
+	f.Add(svixID, svixTimestamp, svixSignature, []byte(`{"test": 1}`))
 	f.Add(svixID, "9223372036854775807", svixSignature, []byte(svixBody))
 	f.Add(svixID, "-9223372036854775808", svixSignature, []byte(svixBody))
 	f.Add("", svixTimestamp, svixSignature, []byte(""))

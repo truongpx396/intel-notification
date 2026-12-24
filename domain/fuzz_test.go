@@ -20,26 +20,26 @@ func fuzzSigner() signer {
 	return signer{"ed1", "EdDSA", ed25519.NewKeyFromSeed([]byte("fuzz-seed-fuzz-seed-fuzz-seed-32"))}
 }
 
-func fuzzJWKS(t testing.TB) []byte {
-	t.Helper()
+func fuzzJWKS(tb testing.TB) []byte {
+	tb.Helper()
 	pub := fuzzSigner().key.(ed25519.PrivateKey).Public().(ed25519.PublicKey)
 	out, err := json.Marshal(map[string]any{"keys": []any{edJWK("ed1", pub)}})
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	return out
 }
 
 // fuzzToken is claims signed with the fuzz key.
-func fuzzToken(t testing.TB, claims map[string]any) string {
-	t.Helper()
+func fuzzToken(tb testing.TB, claims map[string]any) string {
+	tb.Helper()
 	head, err := json.Marshal(map[string]any{"alg": "EdDSA", "kid": "ed1"})
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	body, err := json.Marshal(claims)
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	input := b64(head) + "." + b64(body)
 	return input + "." + b64(ed25519.Sign(fuzzSigner().key.(ed25519.PrivateKey), []byte(input)))
@@ -61,8 +61,13 @@ func FuzzVerifyToken(f *testing.F) {
 		f.Fatal(err)
 	}
 	recipient, producer := fuzzToken(f, fuzzRecipientClaims), fuzzToken(f, fuzzProducerClaims)
+	other := fuzzToken(f, map[string]any{
+		"iss": "alpha", "exp": fuzzNow.Add(10 * time.Minute).Unix(),
+		"tenant": map[string]string{"kind": "workspace", "id": "w1"}, "recipient": map[string]string{"kind": "user", "id": "u2"},
+	})
+	forged := other[:strings.LastIndex(other, ".")] + recipient[strings.LastIndex(recipient, "."):]
 	for _, seed := range []string{
-		recipient, producer, "", ".", "..", "a.b.c",
+		recipient, producer, forged, "", ".", "..", "a.b.c",
 		strings.Replace(recipient, ".", "\n.", 1), recipient + "\n", recipient + "=",
 		b64([]byte(`{"alg":"none","kid":"ed1"}`)) + "." + strings.Split(recipient, ".")[1] + ".AA",
 		b64([]byte(`{"alg":"HS256","kid":"ed1"}`)) + "." + strings.Split(recipient, ".")[1] + ".AA",
@@ -112,11 +117,11 @@ func FuzzParseJWKS(f *testing.F) {
 	})
 }
 
-func fuzzUnsubscriber(t testing.TB) *domain.UnsubscribeSigner {
-	t.Helper()
+func fuzzUnsubscriber(tb testing.TB) *domain.UnsubscribeSigner {
+	tb.Helper()
 	s, err := domain.NewUnsubscribeSigner("k1", map[string][]byte{"k1": []byte("0123456789abcdef0123456789abcdef")}, domain.MinUnsubscribeTTL)
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	return s
 }
@@ -125,6 +130,7 @@ func fuzzUnsubscriber(t testing.TB) *domain.UnsubscribeSigner {
 func FuzzUnsubscribeRoundTrip(f *testing.F) {
 	f.Add("aisat", "workspace", "w1", "user", "u1", "ingestion_complete", "email")
 	f.Add("a", "k.k", `i"d`, "<>&", "\x00", "a:b", "é")
+	f.Add("a", "workspace", "w\xff", "user", "u1", "t", "email") // not UTF-8: JSON would rewrite it
 	signer := fuzzUnsubscriber(f)
 	f.Fuzz(func(t *testing.T, realm, tenantKind, tenantID, recipientKind, recipientID, topic, channel string) {
 		t.Parallel()
@@ -160,7 +166,14 @@ func FuzzVerifyUnsubscribe(f *testing.F) {
 	if err != nil {
 		f.Fatal(err)
 	}
-	for _, seed := range []string{token, token + "\n", "", "v1", "v1.k1..", "v2.k1.e30.AA", "v1.k2.e30.AA"} {
+	theirs := made
+	theirs.Identity.Recipient.ID = "u2"
+	other, err := signer.Sign(theirs, fuzzNow)
+	if err != nil {
+		f.Fatal(err)
+	}
+	forged := other[:strings.LastIndex(other, ".")] + token[strings.LastIndex(token, "."):]
+	for _, seed := range []string{token, forged, token + "\n", "", "v1", "v1.k1..", "v2.k1.e30.AA", "v1.k2.e30.AA"} {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, in string) {

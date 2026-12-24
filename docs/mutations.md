@@ -1951,6 +1951,12 @@ by restoring the stub (`retire-stub`), because the tests were written while Dock
 | 2026-12-24 | R-22 | a dead letter is kept while its key guards it | no floor for `DeadLetterRetention` | Killed by `TestConfigValidate` | Validate blamed [], want [DeadLetterRetention] |
 | 2026-12-24 | R-22 | a retry comes while its key still guards | no ceiling on `BackoffCeiling` | Killed by `TestConfigValidate` | Validate blamed [], want [BackoffCeiling] |
 | 2026-12-24 | R-23 | a shard count a shard cannot name is refused | no upper bound on `Shards` | Killed by `TestConfigValidate` | `config_test.go`: Validate blamed [], want [Shards]: shard 32768 would be shard -32768 |
+| 2026-12-24 | R-23 | a cursor that is read is one the store wrote | the decoded position is not written back and compared | Killed by `FuzzDecodeCursor` | `inbox_cursor_test.go`: cursor "...+1..." was read, and the store writes its position differently |
+| 2026-12-24 | R-23 | the token fuzz target sees an unchecked signature | `verifyJWS` accepts any signature bytes | Killed by `FuzzVerifyToken` | `fuzz_test.go`: verified as recipient u2, which nothing signed |
+| 2026-12-24 | R-23 | the unsubscribe fuzz target sees an unchecked MAC | `Verify` accepts any non-empty MAC | Killed by `FuzzVerifyUnsubscribe` | `fuzz_test.go`: Verify(forged) = u2, which nothing signed |
+| 2026-12-24 | R-23 | a signed scope comes back as it went in | `Sign` takes strings that are not UTF-8 | Killed by `FuzzUnsubscribeRoundTrip` | `fuzz_test.go`: Verify(Sign(w\xff)) = w\ufffd |
+| 2026-12-24 | R-23 | the webhook fuzz target sees an unchecked signature | any decodable `v1` field verifies | Killed by `FuzzResendVerify` | `resendhook_fuzz_test.go`: verified with a signature that signs none of them |
+| 2026-12-24 | R-23 | the bus fuzz target sees a tenant the subject does not name | the tenant token is not compared | Killed by `FuzzDecode` | `decode_fuzz_test.go`: read tenant w2 for w1's token |
 
 **Stage 11 (T048–T052), how the rows above were made.** Each row was run: the change was made to the committed file, the
 named suite run, the failure read, and the file restored. A row marked **SURVIVED** is a gap that was found and closed (and has a

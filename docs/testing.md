@@ -227,6 +227,14 @@ browser project). Each run mints a new key under one key id, and the compose sta
 seconds (`NOTIFY_JWKS_MIN_REFETCH`); requests that arrive together after that are all followed by the one fetch (D56). A
 stack started before the init scripts existed has a volume the schema was built into as a superuser: `down -v` first.
 
+## Fuzzing
+
+The parsers that read what a stranger wrote (tokens and key sets, unsubscribe tokens, templates, inbox
+cursors, webhook signatures, bus payloads) each have a `Fuzz` target that asserts a property, not only that
+nothing panics. `make test` runs them over their seeds; `make fuzz` searches beyond the seeds, and CI does
+so for 20 s a target. A failing input lands in the package's `testdata/fuzz/`: commit it with the fix, and
+it is a seed from then on.
+
 ## Benchmarks
 
 `make bench` measures what one PostgreSQL primary sustains. It answers "where is the ceiling and what is

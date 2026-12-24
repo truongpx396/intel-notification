@@ -213,6 +213,7 @@ make verify-schema     # migrations + schema assertions on a throwaway PostgreSQ
 make test-integration  # the adapters and use-cases against PostgreSQL 16 via Testcontainers (Docker)
 make test-pg-next      # both of those again on PostgreSQL 17 (Docker); CI runs 16 and 17
 make vuln              # known vulnerabilities the code can reach (needs the network)
+make fuzz              # search the hand-written parsers, 30s each (FUZZTIME=)
 make ci                # everything CI runs today
 ```
 

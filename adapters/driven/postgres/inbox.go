@@ -177,7 +177,13 @@ func decodeCursor(cursor string) (time.Time, string, error) {
 	if err != nil {
 		return time.Time{}, "", domain.ErrInvalidCursor
 	}
-	return time.UnixMicro(us).UTC(), strings.ToLower(id), nil
+	// The parsers above read several spellings of one position ("+1", "01", an upper-case id, a line
+	// break inside the base64). Only the one this store writes is its own.
+	at, id := time.UnixMicro(us).UTC(), strings.ToLower(id)
+	if encodeCursor(at, id) != cursor {
+		return time.Time{}, "", domain.ErrInvalidCursor
+	}
+	return at, id, nil
 }
 
 var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)

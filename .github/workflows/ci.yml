@@ -100,6 +100,19 @@ jobs:
       - name: govulncheck
         run: make vuln
 
+  fuzz:
+    name: fuzz the parsers (short)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # A short search from the seeds on every change. A failure prints the input: add it under the package's
+      # testdata/fuzz, with the fix.
+      - name: Fuzz each target
+        run: make fuzz FUZZTIME=20s
+
   proto:
     name: proto (lint, generated code, breaking changes)
     runs-on: ubuntu-latest

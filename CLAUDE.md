@@ -26,6 +26,7 @@ make test-integration  # -tags integration, PostgreSQL 16 via Testcontainers (ne
 make verify-schema     # migrations + schema assertions on a throwaway PG16 (needs Docker)
 make lint              # golangci-lint v2: depguard boundaries, paralleltest, gosec, goimports
 make vuln              # govulncheck with go.mod's toolchain (needs the network)
+make fuzz              # search the parsers' fuzz targets, FUZZTIME=30s each
 make arch-lint         # go-arch-lint: the hexagon's dependency graph
 make lint-sql          # migration hygiene (BEGIN/COMMIT, header comment, numbering)
 make proto-lint proto-check proto-breaking   # the gRPC proto: buf lint, generated code current, no breaking change (needs buf)
