@@ -501,6 +501,8 @@ type Notifier interface {
 
 	// NotifyTx does the same inside a transaction the CALLER owns and commits (D28). The
 	// engine never commits or rolls it back. Returns ErrTxUnsupported from a remote Notifier.
+	// In a transaction stricter than READ COMMITTED, a key committed since its snapshot is a
+	// serialization failure (SQLSTATE 40001); the transaction run again gets the replay.
 	NotifyTx(ctx context.Context, tx Tx, n Notification) (Receipt, error)
 
 	// Broadcast records a durable broadcast and returns; expansion runs in the worker, a

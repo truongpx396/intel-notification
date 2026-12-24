@@ -171,6 +171,12 @@ _, err := eng.Notifier.NotifyTx(ctx, tx, n)
 tx.Commit(ctx)
 ```
 
+Use READ COMMITTED, PostgreSQL's default. In a REPEATABLE READ or SERIALIZABLE transaction, a key that another
+transaction committed after yours took its snapshot is not answered as a replay: the call fails with PostgreSQL's
+serialization failure (SQLSTATE `40001`, reachable with `errors.As` on `*pgconn.PgError`) and your transaction is
+aborted. Run the whole transaction again, as for any serialization failure, and it gets the replay. Nothing is
+ever written twice.
+
 Otherwise you have a dual write: commit then crash before `Notify`, and the notification is lost
 ([D28](../specs/001-notification-core/design-decisions.md#d28)). If you cannot share a transaction — service
 mode, or a different database — call `Notify` after commit with a deterministic `IdemKey`, and retry it
