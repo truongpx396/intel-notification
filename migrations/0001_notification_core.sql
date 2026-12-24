@@ -281,6 +281,11 @@ CREATE UNIQUE INDEX notification_outbox_one_per_digest_address
 -- row in this table is pending, so the index needs no partial predicate.
 CREATE INDEX notification_outbox_claim_idx
     ON notification_outbox (shard, next_attempt_at);
+-- The critical rows of a shard, which a claim takes first (D69). Partial: a row of
+-- any other priority is not in it, and no claim writes its columns, so an update
+-- stays HOT (D19).
+CREATE INDEX notification_outbox_urgent_idx
+    ON notification_outbox (shard, next_attempt_at) WHERE priority = 'critical';
 
 -- Bulk deferral of one tenant's channel backlog when its quota is spent (D24).
 CREATE INDEX notification_outbox_tenant_idx

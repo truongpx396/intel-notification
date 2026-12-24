@@ -272,10 +272,11 @@ SELECT n.id, n.created_at, $1::text, $2::text, $3::text, $4::text, $5::text,
 const benchSeedSQL = `
 INSERT INTO notification_outbox (notification_id, notification_created_at, realm, tenant_kind,
                                  tenant_id, recipient_kind, recipient_id, topic, channel, shard,
-                                 next_attempt_at)
+                                 next_attempt_at, priority)
 SELECT gen_random_uuid(), $2, 'aisat', 'workspace', 'w' || (g % 50), 'user', 'u' || g,
        'ingestion_complete', 'email', (g % $3::bigint)::smallint,
-       now() - interval '1 minute' - g * interval '1 microsecond'
+       now() - interval '1 minute' - g * interval '1 microsecond',
+       CASE WHEN $4::bigint > 0 AND g % $4::bigint = 0 THEN 'critical' ELSE 'info' END
   FROM generate_series(1, $1::bigint) AS g`
 
 // benchSeed fills the queue with n due rows, then analyzes and checkpoints so
@@ -284,7 +285,7 @@ SELECT gen_random_uuid(), $2, 'aisat', 'workspace', 'w' || (g % 50), 'user', 'u'
 func benchSeed(b *testing.B, db *pgtest.DB, n int) {
 	b.Helper()
 	ctx := b.Context()
-	if _, err := db.Admin.Exec(ctx, benchSeedSQL, n, fixtureDay, benchShards); err != nil {
+	if _, err := db.Admin.Exec(ctx, benchSeedSQL, n, fixtureDay, benchShards, benchCriticalEvery(b)); err != nil {
 		b.Fatalf("seed %d queue rows: %v", n, err)
 	}
 	for _, stmt := range []string{`ANALYZE notification_outbox`, `CHECKPOINT`} {
@@ -317,6 +318,21 @@ func benchUUID() string {
 	}
 	u[6], u[8] = u[6]&0x0f|0x40, u[8]&0x3f|0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:])
+}
+
+// benchCriticalEvery is how often a seeded row is critical (D69): every n-th, or none for 0, the
+// default. A number that shares no factor with benchShards, such as 97, spreads them over the shards.
+func benchCriticalEvery(b *testing.B) int {
+	b.Helper()
+	v := os.Getenv("BENCH_CRITICAL_EVERY")
+	if v == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		b.Fatalf("BENCH_CRITICAL_EVERY=%q: want a number of rows, or 0", v)
+	}
+	return n
 }
 
 func benchBacklog(b *testing.B) int {

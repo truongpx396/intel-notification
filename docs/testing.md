@@ -244,7 +244,7 @@ is not a gate and is not in `make ci`.
 | Benchmark | Measures |
 |---|---|
 | `BenchmarkQueueCycle` | Drain a backlog: claim a batch, finish each delivery. Matrix of 1, 4 and 16 workers by batch 10 and 100, with and without the address-binding step that email, SMS and push add (in-app has none). The provider call is free, so this is the database's ceiling, not a provider's |
-| `BenchmarkClaimLatencyWithBacklog` | One `Claim` against a large backlog of due rows — the plan's "claim p95 < 20 ms with 1 M pending rows" (`BENCH_BACKLOG=1000000`) |
+| `BenchmarkClaimLatencyWithBacklog` | One `Claim` against a large backlog of due rows — the plan's "claim p95 < 20 ms with 1 M pending rows" (`BENCH_BACKLOG=1000000`); `BENCH_CRITICAL_EVERY=97` makes every 97th row critical ([D69](../specs/001-notification-core/design-decisions.md#d69)) |
 | `BenchmarkAcceptProxy` | The write footprint of accepting a notification: inbox row, idempotency guard, two queue rows, in one statement under the recipient's scope |
 
 Each run reports throughput, p50/p95/p99 latency, **WAL bytes per delivery** and, for the queue, the

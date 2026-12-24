@@ -579,8 +579,11 @@ func TestClaimTakesCriticalWorkBeforeAnOlderBacklog(t *testing.T) {
 	if got, want := claimed(1), []string{first}; !slices.Equal(got, want) {
 		t.Fatalf("a claim of one = %v, want the oldest critical row %v", got, want)
 	}
-	if got, want := claimed(2), sorted(last, oldest); !slices.Equal(got, want) {
-		t.Fatalf("a claim of two = %v, want the other critical row and the oldest of the rest %v", got, want)
+	// The same queue again, in one claim with room for more than the critical rows: the oldest critical
+	// row is also the oldest row, so a second part that looked at it again would come up one short.
+	e.lapseLeases(7)
+	if got, want := claimed(3), sorted(first, last, oldest); !slices.Equal(got, want) {
+		t.Fatalf("a claim of three = %v, want both critical rows and the oldest of the rest %v", got, want)
 	}
 	if got, want := claimed(10), sorted(warning, info); !slices.Equal(got, want) {
 		t.Fatalf("a claim of the rest = %v, want %v: what is held and what is not due stay", got, want)

@@ -143,7 +143,8 @@ leaves when its delivery finishes ([D20](design-decisions.md#d20)), so the table
 | `quiet_hours_override` | A critical delivery inside quiet hours ([D9](design-decisions.md#d9)) |
 
 Unique on `(notification_id, channel, address_key)` and on `(digest_id, address_key)`. The claim rides
-`(shard, next_attempt_at)`; bulk tenant deferral rides `(realm, tenant, channel, next_attempt_at)`.
+`(shard, next_attempt_at)`, and takes a shard's critical rows first by a partial index of the same columns
+([D69](design-decisions.md#d69)); bulk tenant deferral rides `(realm, tenant, channel, next_attempt_at)`.
 Autovacuum runs at 1% dead tuples, because every claim, retry and deferral is an `UPDATE`, and the
 fillfactor is 60 so an update's new row version fits in the same page.
 

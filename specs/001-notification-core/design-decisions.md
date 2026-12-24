@@ -16,7 +16,7 @@ Four kinds of entry carry a tag:
 - **measured** comes from running the system rather than reading it: D38, and the amendments marked on
   D19 and D20. Each states what was run and what was not.
 - **built** comes from implementing a stage and finding the specification silent where the code had to
-  choose: D39–D68. Each names the test that holds the choice, so a later reader can tell what was
+  choose: D39–D69. Each names the test that holds the choice, so a later reader can tell what was
   decided from what merely happened.
 
 Every entry that claims a property names the test that asserts it: a schema test (`TEST n` in
@@ -1946,6 +1946,31 @@ has removed cannot be compared and reads as the same.
 Held by `NotifierContract`, `TestAReplayThatSaysSomethingElseSaysSo`,
 `TestABroadcastReplayThatSaysSomethingElseSaysSo`, `TestAPreCheckHitSaysWhenTheContentIsNotWhatTheKeyWasAcceptedFor`
 and `TestAReusedKeyIsSaidToTheProducerAndScrapedFromMetrics`.
+
+## D69 — A claim takes its shard's critical rows first · *measured*
+
+**Decision.** `Queue.Claim` leases the due critical rows of the shard, oldest first, and fills what is left of the
+batch with the rest, oldest first. A partial index, `(shard, next_attempt_at) WHERE priority = 'critical'`,
+serves the first part. Warning and info are not told apart.
+
+**Alternative.** A priority rank as a column of the claim index. The due time would then be bounded within each
+rank only, so every claim would step over the rows of a higher rank that are not yet due, deferrals and retries
+included, before it reached the next.
+
+**What goes wrong without it.** A claim ordered by due time alone puts a critical notification behind everything
+queued before it in its shard: one tenant's backlog of info sends delays a password reset by the length of it.
+
+**What it costs.** Strict priority: while a shard has a full batch of due critical rows, nothing else in it is
+claimed. Critical is meant to be rare. A second small index and a second probe on each claim. A critical row
+still waits until the dispatcher's pass reaches its shard.
+
+Measured (PostgreSQL 16 in Docker, `fsync` on, four alternating rounds of the two builds on one laptop;
+`make bench` shapes, medians): the differences were within the spread between rounds. Claim p50 moved by
+−0.4 to +0.1 ms, WAL per delivery and the share of HOT updates did not move, and neither did throughput beyond
+±5%. With one row in 97 critical, claim p50 against a 200,000-row backlog was 2.3 ms, against 2.3 ms before.
+
+Held by `TestClaimTakesCriticalWorkBeforeAnOlderBacklog` and `TestClaimSkipsACriticalRowAnotherClaimerHolds`;
+`make verify-schema` TEST 12 holds that no index covers a column a claim writes.
 
 ## Open decisions
 
