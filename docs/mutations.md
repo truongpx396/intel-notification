@@ -1859,6 +1859,11 @@ by restoring the stub (`retire-stub`), because the tests were written while Dock
 | 2026-12-24 | R-10 | The probe does not wait for a client that ignores its deadline | `within` waits for the check | Killed by `TestReadyzDoesNotWaitForACheckThatIgnoresItsDeadline` | `httpapi_test.go: the probe waited for a check that ignores its deadline` |
 | 2026-12-24 | R-10 | A degrading check is given less time than the probe's timeout | it is given the full three seconds | Killed by `TestReadyzStaysReadyWithoutADependencyItCanServeWithout` | `httpapi_test.go: /readyz with redis back = 200 {"status":"ok","degraded":["redis"]}` |
 | 2026-12-24 | R-10 | The service marks Redis as something it serves without | `Degrades` is left off in `service.go` | Killed by `TestTheServiceStaysReadyWithoutRedis` | `service_integration_test.go: readyz with Redis gone = 503, want 200 naming redis as degraded` |
+| 2026-12-24 | R-11 | A set that is held is served while it is fetched again | a stale set is fetched while the caller waits | Killed by `TestACachedSetIsServedWhileItIsRefreshed` | `keys_test.go: a request waited for the refresh with a set already held` |
+| 2026-12-24 | R-11 | A request that gives up does not fail the fetch | the fetch runs on the request's context | Killed by `TestACancelledRequestDoesNotFailTheFetch` | `keys_test.go: For after the cancelled request = ... context canceled, want the keys` |
+| 2026-12-24 | R-11 | One fetch runs at a time | a fetch starts beside one in progress | Killed by `TestColdUsesFetchOnce` | `keys_test.go: 16 fetches for 16 simultaneous first uses, want 1` |
+| 2026-12-24 | R-11 | A first use joins a fetch already running | a throttled first use does not wait | Killed by `TestColdUsesFetchOnce` | `keys_test.go: the keys of realm "alpha" are not available` |
+| 2026-12-24 | R-11 | An unknown key id waits for the fetch in progress | a refetch beside a running fetch is throttled | Killed by `TestManyRequestsAtOnceAfterAKeyIsRotatedInPlaceAreAllFollowed` | `tokens_test.go: 9 of 32 simultaneous requests with tokens signed by the host's new key were refused` |
 
 **Stage 11 (T048–T052), how the rows above were made.** Each row was run: the change was made to the committed file, the
 named suite run, the failure read, and the file restored. A row marked **SURVIVED** is a gap that was found and closed (and has a

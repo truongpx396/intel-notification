@@ -389,6 +389,7 @@ func TestACachedSetIsServedWhileItIsRefreshed(t *testing.T) {
 	h.serve("/alpha.json", notifytest.JWKS(old, rotated))
 	clk.Advance(11 * time.Minute)
 	for range 8 {
+		clk.Advance(2 * time.Minute) // past the refetch interval too: the fetch in progress is the one, however long it takes
 		set := within(t, "a request waited for the refresh with a set already held", func() domain.KeySet {
 			set, err := k.For(context.Background(), "alpha")
 			if err != nil {

@@ -17,9 +17,15 @@ import (
 // maxJWKSBytes bounds what is read from a host's JWKS endpoint. A real key set is a few kilobytes.
 const maxJWKSBytes = 1 << 20
 
+// fetchTimeout bounds one fetch, which is nobody's request: the client's own timeout is shorter by
+// default, and a replacement client may have none.
+const fetchTimeout = 10 * time.Second
+
 // Keys holds each realm's JWKS: the keys that realm's host signs recipient and producer tokens with. It
 // fetches a realm's set on first use, keeps it for a while, and fetches again when a token names a key id
-// the set does not hold, once and bounded, because the host may have rotated its keys (T050).
+// the set does not hold, once and bounded, because the host may have rotated its keys (T050). A set it
+// holds is served while it is fetched again, so a slow host holds up no request of its realm once the
+// first set is in.
 type Keys struct {
 	client     *http.Client
 	now        func() time.Time
@@ -29,8 +35,8 @@ type Keys struct {
 	realms     map[domain.Realm]*realmKeys
 }
 
-// realmKeys is one realm's cached set. Its mutex is held across a fetch, so simultaneous first uses make
-// one request and not one each.
+// realmKeys is one realm's cached set. One fetch runs at a time, beside the requests: its mutex is never
+// held across it.
 type realmKeys struct {
 	// gen counts the sets this has held: a caller that verified against one generation can tell a later one is there.
 	gen       uint64
@@ -40,6 +46,7 @@ type realmKeys struct {
 	have      bool
 	lastTry   time.Time // the last fetch attempted, whether or not it succeeded
 	lastError error
+	inflight  chan struct{} // closed when the fetch in progress has been recorded; nil: none
 }
 
 // KeysOption configures Keys.
@@ -147,22 +154,48 @@ func (k *Keys) fetch(ctx context.Context, rk *realmKeys) (domain.KeySet, error) 
 	return set, nil
 }
 
-// refresh fetches, records the attempt, and keeps the last good set on a failure. The caller holds rk.mu.
-func (k *Keys) refresh(ctx context.Context, rk *realmKeys) {
-	rk.lastTry = k.now()
-	set, err := k.fetch(ctx, rk)
-	if err != nil {
-		rk.lastError = err
-		return
+// startLocked begins a fetch unless one is running, and returns what closes when it has been recorded. The
+// fetch is nobody's request, so a caller that gives up does not fail it for everyone: a failure would keep
+// the realm from being asked again for a whole interval. The caller holds rk.mu.
+func (k *Keys) startLocked(ctx context.Context, rk *realmKeys) <-chan struct{} {
+	if rk.inflight != nil {
+		return rk.inflight
 	}
-	rk.set, rk.have, rk.lastError = set, true, nil
-	rk.gen++
+	done := make(chan struct{})
+	rk.inflight, rk.lastTry = done, k.now()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fetchTimeout)
+	go func() {
+		defer cancel()
+		set, err := k.fetch(ctx, rk) // rk.url never changes
+		rk.mu.Lock()
+		defer rk.mu.Unlock()
+		if err != nil {
+			rk.lastError = err // the last good set is kept
+		} else {
+			rk.set, rk.have, rk.lastError = set, true, nil
+			rk.gen++
+		}
+		rk.inflight = nil
+		close(done)
+	}()
+	return done
 }
 
-// For returns realm's key set: the cached one while it is fresh, else a fetch. A fetch that fails keeps
-// the last good set and uses it, so a host whose JWKS endpoint blinks does not sign everybody out, and is
-// not tried again until the refetch interval has passed. A realm that has never been fetched has no keys,
-// which is an error and not an empty set.
+// await waits for a fetch, or for the caller to give up on it.
+func await(ctx context.Context, done <-chan struct{}) error {
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// For returns realm's key set. A set that is held is returned at once, and fetched again beside the caller
+// once it is older than the ttl or its last fetch failed: a fetch that fails keeps the last good set and
+// uses it, so a host whose JWKS endpoint blinks does not sign everybody out, and is not tried again until
+// the refetch interval has passed. A realm that holds no set yet is fetched while the caller waits. A realm
+// that has never been fetched has no keys, which is an error and not an empty set.
 func (k *Keys) For(ctx context.Context, realm domain.Realm) (domain.KeySet, error) {
 	set, _, err := k.forGen(ctx, realm)
 	return set, err
@@ -175,17 +208,32 @@ func (k *Keys) forGen(ctx context.Context, realm domain.Realm) (domain.KeySet, u
 		return domain.KeySet{}, 0, fmt.Errorf("no JWKS is configured for realm %q", realm)
 	}
 	rk.mu.Lock()
-	defer rk.mu.Unlock()
 	now := k.now()
 	fresh := rk.have && now.Sub(rk.lastTry) < k.ttl && rk.lastError == nil
-	waiting := !rk.lastTry.IsZero() && now.Sub(rk.lastTry) < k.minRefetch
-	if !fresh && !waiting {
-		k.refresh(ctx, rk)
-	}
+	throttled := !rk.lastTry.IsZero() && now.Sub(rk.lastTry) < k.minRefetch
 	if rk.have {
+		if !fresh && !throttled {
+			k.startLocked(ctx, rk)
+		}
+		defer rk.mu.Unlock()
 		return rk.set, rk.gen, nil
 	}
-	if rk.lastError != nil {
+	var done <-chan struct{}
+	if rk.inflight != nil || !throttled {
+		done = k.startLocked(ctx, rk)
+	}
+	rk.mu.Unlock()
+	if done != nil {
+		if err := await(ctx, done); err != nil {
+			return domain.KeySet{}, 0, err
+		}
+	}
+	rk.mu.Lock()
+	defer rk.mu.Unlock()
+	switch {
+	case rk.have:
+		return rk.set, rk.gen, nil
+	case rk.lastError != nil:
 		return domain.KeySet{}, 0, fmt.Errorf("the keys of realm %q could not be fetched: %w", realm, rk.lastError)
 	}
 	return domain.KeySet{}, 0, fmt.Errorf("the keys of realm %q are not available", realm)
@@ -193,7 +241,7 @@ func (k *Keys) forGen(ctx context.Context, realm domain.Realm) (domain.KeySet, u
 
 // Refetch fetches realm's set again because a token named a key id it did not hold. It does so at most
 // once per refetch interval, counted from the last fetch of any kind: within it, it reports
-// refetched=false and the set it has.
+// refetched=false and the set it has. A fetch already running is waited for, and is what it returns.
 func (k *Keys) Refetch(ctx context.Context, realm domain.Realm) (set domain.KeySet, refetched bool, err error) {
 	set, _, refetched, err = k.refetchGen(ctx, realm)
 	return set, refetched, err
@@ -206,13 +254,24 @@ func (k *Keys) refetchGen(ctx context.Context, realm domain.Realm) (set domain.K
 		return domain.KeySet{}, 0, false, fmt.Errorf("no JWKS is configured for realm %q", realm)
 	}
 	rk.mu.Lock()
-	defer rk.mu.Unlock()
-	if !rk.lastTry.IsZero() && k.now().Sub(rk.lastTry) < k.minRefetch {
+	var done <-chan struct{}
+	switch {
+	case rk.inflight != nil:
+		done = rk.inflight
+	case !rk.lastTry.IsZero() && k.now().Sub(rk.lastTry) < k.minRefetch:
+		defer rk.mu.Unlock()
 		return rk.set, rk.gen, false, nil
+	default:
+		done, refetched = k.startLocked(ctx, rk), true
 	}
-	k.refresh(ctx, rk)
+	rk.mu.Unlock()
+	if err := await(ctx, done); err != nil {
+		return domain.KeySet{}, 0, refetched, err
+	}
+	rk.mu.Lock()
+	defer rk.mu.Unlock()
 	if rk.lastError != nil {
-		return rk.set, rk.gen, true, fmt.Errorf("the keys of realm %q could not be fetched: %w", realm, rk.lastError)
+		return rk.set, rk.gen, refetched, fmt.Errorf("the keys of realm %q could not be fetched: %w", realm, rk.lastError)
 	}
-	return rk.set, rk.gen, true, nil
+	return rk.set, rk.gen, refetched, nil
 }
