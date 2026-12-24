@@ -24,6 +24,9 @@ type Config struct {
 	// GRPCAddr serves the producer and management surface. It is a capability to send as a product, so it
 	// belongs on an internal network.
 	GRPCAddr string
+	// MetricsAddr serves /metrics to the deployment's scraper, on a listener of its own and never on the
+	// recipient-facing one; empty serves none.
+	MetricsAddr string
 	// PublicURL is the address the REST surface has outside, where an unsubscribe link in an email points.
 	PublicURL string
 

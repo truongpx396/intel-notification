@@ -66,6 +66,9 @@ type systemClock struct{}
 
 func (systemClock) Now() time.Time { return time.Now() }
 
+// MetricsAddr is where /metrics is served, once Build has returned; empty when it is off.
+func (s *Service) MetricsAddr() string { return "" }
+
 // HTTPAddr is where the REST surface listens, once Build has returned; empty for a role with none.
 func (s *Service) HTTPAddr() string {
 	if s.httpLn == nil {

@@ -207,3 +207,23 @@ func TestResendWebhookSecretsAreRefusedWhenTheyWouldBeWrong(t *testing.T) {
 		})
 	}
 }
+
+// R-02: /metrics is served on a listener of its own, :9100 unless it is set or turned off.
+func TestTheMetricsListenerIsConfigurable(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ set, want string }{
+		"unset is the default": {"", ":9100"},
+		"an address":           {"127.0.0.1:9191", "127.0.0.1:9191"},
+		"off":                  {"off", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			kv := good()
+			kv["NOTIFY_METRICS_ADDR"] = tc.set
+			c, err := LoadConfig(env(kv))
+			if err != nil || c.MetricsAddr != tc.want {
+				t.Fatalf("MetricsAddr = %q, %v, want %q", c.MetricsAddr, err, tc.want)
+			}
+		})
+	}
+}

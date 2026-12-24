@@ -185,6 +185,7 @@ VALUES ('local', 'email', 'resend', 0, $1::jsonb, $2)`,
 			"NOTIFY_ALLOW_INSECURE_HTTP":    "true",
 			"NOTIFY_HTTP_ADDR":              "127.0.0.1:0",
 			"NOTIFY_GRPC_ADDR":              "127.0.0.1:0",
+			"NOTIFY_METRICS_ADDR":           "127.0.0.1:0",
 			"NOTIFY_PUBLIC_URL":             "http://notify.example.test",
 			"NOTIFY_UNSUBSCRIBE_KEYS":       "k1=" + write("unsub-key", strings.Repeat("u", 40)),
 			"NOTIFY_OPERATOR_TOKENS":        operatorTokens,
@@ -448,7 +449,7 @@ func TestTheServiceRefusesADatabaseRoleThatBypassesRowLevelSecurity(t *testing.T
 			return map[string]string{
 				"NOTIFY_PG_DSN": dsn, "NOTIFY_REDIS_URL": fmt.Sprintf("redis://%s/%d", redisOpt.Addr, redisOpt.DB),
 				"NOTIFY_REALM_BINDINGS": "p=local", "NOTIFY_RECIPIENT_JWKS": "local=https://host.example.test/jwks.json",
-				"NOTIFY_HTTP_ADDR": "127.0.0.1:0", "NOTIFY_GRPC_ADDR": "127.0.0.1:0", "NOTIFY_ALLOW_PRIVILEGED_DB_ROLE": allow,
+				"NOTIFY_HTTP_ADDR": "127.0.0.1:0", "NOTIFY_GRPC_ADDR": "127.0.0.1:0", "NOTIFY_METRICS_ADDR": "off", "NOTIFY_ALLOW_PRIVILEGED_DB_ROLE": allow,
 			}[k]
 		}
 	}
@@ -843,5 +844,54 @@ func TestAResendWebhookSecretIsRotatedByOverlap(t *testing.T) {
 	unknown := "whsec_" + base64.StdEncoding.EncodeToString([]byte("a secret nobody configured"))
 	if code := w.callback(body, svixHeaders(unknown, "msg_2", now, body)); code != http.StatusUnauthorized {
 		t.Errorf("signed with a secret nobody configured: status %d, want 401", code)
+	}
+}
+
+// httpGet is one GET without credentials.
+func httpGet(t *testing.T, url string) (int, string) {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, string(body)
+}
+
+// R-02. What the engine alarms on reaches a scraper: a delivery parked as a dead letter, and the calls that
+// brought it, are in /metrics, on a listener of its own and not on the recipient-facing one.
+func TestADeadLetteredDeliveryIsScrapedFromMetrics(t *testing.T) {
+	t.Parallel()
+	w := startService(t, true)
+	// With no templates the email has no copy to send, so it is rejected and parked.
+	if failedAt, err := w.scenario(true); err == nil {
+		t.Fatalf("the scenario passed (%q), want the email rejected for want of copy", failedAt)
+	}
+	addr := w.svc.MetricsAddr()
+	if addr == "" {
+		t.Fatal("no metrics listener")
+	}
+	var body string
+	if err := eventually(20*time.Second, func() error {
+		var code int
+		code, body = httpGet(t, "http://"+addr+"/metrics")
+		if code != http.StatusOK || !strings.Contains(body, `notify_dlq_dead_count_total{channel="email",reason="rejected"} 1`) {
+			return fmt.Errorf("/metrics = %d, with no dead letter counted", code)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("%v", err)
+	}
+	for _, want := range []string{`notify_grpc_requests_total{code="OK",method="/notify.v1.Notifier/Notify"} 1`, `notify_deliveries_total{channel="in_app",outcome="delivered"} 1`, "notify_dispatch_claim_duration_seconds_count "} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/metrics has no %q", want)
+		}
+	}
+	if code, _ := httpGet(t, "http://"+w.svc.HTTPAddr()+"/metrics"); code != http.StatusNotFound {
+		t.Errorf("GET /metrics on the recipient-facing listener = %d, want 404", code)
 	}
 }
