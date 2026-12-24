@@ -496,7 +496,8 @@ func TestEmailDeclaresWhatItIsAndTakesItsDedupFromTheProvider(t *testing.T) {
 			if ch.Kind() != "email" {
 				t.Fatalf("Kind = %q, want email", ch.Kind())
 			}
-			want := domain.ChannelCapabilities{NeedsSubject: true, NeedsAddress: true, Dedup: tc.wantLevel, DedupWindow: tc.wantWin}
+			// R-01: the body is HTML, so what the data carries is escaped before it gets here.
+			want := domain.ChannelCapabilities{NeedsSubject: true, NeedsAddress: true, BodyFormat: domain.FormatHTML, Dedup: tc.wantLevel, DedupWindow: tc.wantWin}
 			if got := ch.Capabilities(); got != want {
 				t.Fatalf("Capabilities = %+v, want %+v", got, want)
 			}

@@ -77,6 +77,7 @@ type RenderRequest struct {
 	Locale      string
 	Data        map[string]any
 	Digest      []Notification // members, for a digest
+	BodyFormat  BodyFormat     // the channel's, so the body is escaped for it
 }
 
 // RenderedContent is what a channel sends.
@@ -93,13 +94,24 @@ type ChannelCapabilities struct {
 	NeedsSubject bool // render a subject (email, push title)
 	NeedsAddress bool // false means addressed by the recipient identity alone (in-app)
 	RichContent  bool // consumes RenderedContent.Data (Slack blocks, push payload)
-	InboxBacked  bool // enabling this channel makes the notification visible in the inbox (D26)
+	// BodyFormat is what RenderedContent.Body is to this channel, so the renderer can
+	// escape what the data carries for it. The zero value is FormatText.
+	BodyFormat  BodyFormat
+	InboxBacked bool // enabling this channel makes the notification visible in the inbox (D26)
 
 	// Dedup is the strength of this channel's idempotency on Delivery.IdemKey (D32).
 	Dedup DedupLevel
 	// DedupWindow is, with DedupProvider, how long the provider remembers a key.
 	DedupWindow time.Duration
 }
+
+// BodyFormat is what a channel's message body is read as.
+type BodyFormat string
+
+const (
+	FormatText BodyFormat = ""     // plain text, sent as it is
+	FormatHTML BodyFormat = "html" // HTML: whatever the data carries must be escaped for it
+)
 
 // DedupLevel is how strongly a channel collapses a re-driven delivery. It is
 // ordered: a composite channel declares the weakest of its members (D29).

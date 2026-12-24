@@ -367,6 +367,12 @@ func checkData(v any) error {
 	return nil
 }
 
+// ValidateFor is Validate for a channel whose body is read as format.
+func (t Template) ValidateFor(format BodyFormat) error { return t.Validate() }
+
+// HTMLFromText is plain text as the body of an HTML message.
+func HTMLFromText(s string) string { return s }
+
 // Render returns the content of t for req: its subject and body, and its structured data, each string
 // run as a template over the request's data (or, for a digest, over its members).
 func (t Template) Render(req RenderRequest) (RenderedContent, error) {

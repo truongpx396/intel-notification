@@ -148,3 +148,47 @@ func TestShutdownLetsASendInFlightFinish(t *testing.T) {
 		}
 	})
 }
+
+// htmlChannel records what it is sent and declares an HTML body.
+type htmlChannel struct {
+	mu  sync.Mutex
+	got []domain.Delivery
+}
+
+func (*htmlChannel) Kind() domain.ChannelKind { return "email" }
+func (*htmlChannel) Capabilities() domain.ChannelCapabilities {
+	return domain.ChannelCapabilities{BodyFormat: domain.FormatHTML}
+}
+
+func (h *htmlChannel) Deliver(_ context.Context, d domain.Delivery) (domain.DeliveryResult, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.got = append(h.got, d)
+	return domain.DeliveryResult{Outcome: domain.Delivered}, nil
+}
+
+// noCopy loads a notification whose fallback copy carries markup, and there is no template.
+type noCopy struct{ ports.Store }
+
+func (noCopy) Load(context.Context, domain.Claim) (*domain.Notification, []domain.Notification, bool, error) {
+	return &domain.Notification{Topic: "t", IdemKey: "k1", Title: "Mentioned by <b>Eve</b>", Body: "<a href=x>click</a>"}, nil, false, nil
+}
+
+// R-01: with no template the notification's own copy is sent, and on an HTML channel it is escaped.
+// The body is escaped and the title, which is a subject, is not.
+func TestTheFallbackCopyIsEscapedForAnHTMLChannel(t *testing.T) {
+	t.Parallel()
+	f := newLoopFx(t)
+	ch := &htmlChannel{}
+	f.deps.Channels = notifytest.NewRegistry(ch)
+	f.deps.Store = noCopy{}
+	f.q.script = func(int, domain.Shard) ([]domain.Claim, error) { return []domain.Claim{liveClaim("a")}, nil }
+	d := f.build()
+
+	if _, err := d.Drain(t.Context(), 0, 1); err != nil {
+		t.Fatal(err)
+	}
+	if len(ch.got) != 1 || ch.got[0].Content.Body != "&lt;a href=x&gt;click&lt;/a&gt;" || ch.got[0].Content.Subject != "Mentioned by <b>Eve</b>" {
+		t.Fatalf("sent %+v, want the body escaped and the subject as it is", ch.got)
+	}
+}
