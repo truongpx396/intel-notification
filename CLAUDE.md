@@ -78,7 +78,8 @@ has the rules):
   (REST, the SSE relay, one-click unsubscribe, provider webhooks, operator routes, health), `grpcserver` and
   `grpcclient` (both stand on `wire`, which maps messages and errors; the client side also holds the host's
   `Directory` callback), `auth` (who is calling: realm interceptors from a producer principal, token verification
-  against each realm's JWKS, operator tokens, `Route` to the engine of the caller's realm) and `natsingest` (the
+  against each realm's JWKS, operator tokens, `Route` to the engine of the caller's realm), `route` (the
+  `Notifier` that sends each call to that engine) and `natsingest` (the
   optional JetStream ingest). `api/proto` is the contract's proto and `api/notifyv1` its committed generated Go:
   edit the proto, then `make proto`.
 - `cmd/notifyd`: the service. It assembles every package above from the environment (`config.go`), builds an engine

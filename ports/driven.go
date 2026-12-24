@@ -504,6 +504,12 @@ type Clock interface {
 	Now() time.Time
 }
 
+// SystemClock is the wall clock: the Clock of everything that was given none.
+type SystemClock struct{}
+
+// Now implements Clock.
+func (SystemClock) Now() time.Time { return time.Now() }
+
 // IDSource issues identifiers: UUIDv7 by default, so they sort by creation time.
 type IDSource interface {
 	New() string

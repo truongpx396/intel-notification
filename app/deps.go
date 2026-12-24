@@ -7,7 +7,6 @@ package app
 import (
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/truongpx396/intel-notification/domain"
 	"github.com/truongpx396/intel-notification/ports"
@@ -50,15 +49,10 @@ type Deps struct {
 	IDs               ports.IDSource   // nil: UUIDv7
 }
 
-// systemClock is the default ports.Clock.
-type systemClock struct{}
-
-func (systemClock) Now() time.Time { return time.Now() }
-
 // clockOf is d's clock, or the system clock when none was given.
 func (d Deps) clockOf() ports.Clock {
 	if d.Clock == nil {
-		return systemClock{}
+		return ports.SystemClock{}
 	}
 	return d.Clock
 }

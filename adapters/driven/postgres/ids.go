@@ -4,16 +4,25 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"regexp"
 	"time"
 
 	"github.com/truongpx396/intel-notification/ports"
 )
+
+// uuidPattern is the text of a UUID, of any version. An id a caller sends is checked
+// against it before it reaches a uuid parameter.
+var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
 // uuidV7 builds a version 7 UUID (RFC 9562 §5.7): 48 bits of Unix milliseconds,
 // the version, and the rest random with the variant bits set. Ids from different
 // milliseconds sort by time, which keeps the inbox's primary key (id, created_at)
 // appending to the right of its index instead of landing anywhere in it.
 // Sub-millisecond time is dropped, not rounded.
+//
+// It is written here and not taken from google/uuid's NewV7 because that reads the
+// wall clock, and these ids are stamped from the injected ports.Clock, which a test
+// sets.
 func uuidV7(at time.Time, entropy [10]byte) string {
 	var b [16]byte
 	var ms [8]byte

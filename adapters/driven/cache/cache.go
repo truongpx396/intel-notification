@@ -118,14 +118,10 @@ func WithClock(c ports.Clock) Option { return func(o *options) { o.clock = c } }
 // WithMaxEntries bounds how many topics are held; the default is DefaultMaxEntries.
 func WithMaxEntries(n int) Option { return func(o *options) { o.max = n } }
 
-type systemClock struct{}
-
-func (systemClock) Now() time.Time { return time.Now() }
-
 // NewTopics returns a Topics over registry and writer, keeping each answer for ttl. writer is nil for a
 // registry that is not written to, such as one defined in code, and UpsertTopic then fails.
 func NewTopics(registry ports.TopicRegistry, writer ports.TopicWriter, ttl time.Duration, opts ...Option) *Topics {
-	o := options{clock: systemClock{}, max: DefaultMaxEntries}
+	o := options{clock: ports.SystemClock{}, max: DefaultMaxEntries}
 	for _, opt := range opts {
 		opt(&o)
 	}

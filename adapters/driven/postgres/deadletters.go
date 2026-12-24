@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 
 	"github.com/jackc/pgx/v5"
 
@@ -63,11 +62,9 @@ SELECT source, replayed_at IS NOT NULL
   FROM dead_letters WHERE id = $2::uuid AND realm = $1
  LIMIT 1`
 
-var uuidText = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-
 // ReplayDeadLetter implements ports.Maintenance (T032, NR-007, NS-006).
 func (s *Store) ReplayDeadLetter(ctx context.Context, realm domain.Realm, deadLetterID string) (bool, error) {
-	if realm == "" || !uuidText.MatchString(deadLetterID) {
+	if realm == "" || !uuidPattern.MatchString(deadLetterID) {
 		// An id that cannot name a dead letter is one that names none, to the caller as
 		// to a probe: the database is not asked to parse it.
 		return false, fmt.Errorf("replay %q: %w", deadLetterID, domain.ErrUnknownDeadLetter)

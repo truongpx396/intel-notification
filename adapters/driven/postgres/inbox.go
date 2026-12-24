@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -185,8 +184,6 @@ func decodeCursor(cursor string) (time.Time, string, error) {
 	}
 	return at, id, nil
 }
-
-var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
 // unreadSQL reads at most $7 rows from the partial unread index (D15). $7 is the
 // limit plus one, so seeing it filled says there were more than the limit.

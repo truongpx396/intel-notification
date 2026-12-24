@@ -116,13 +116,9 @@ func WithQuotaErrorHandler(f func(op string, err error)) QuotaOption {
 	}
 }
 
-type systemClock struct{}
-
-func (systemClock) Now() time.Time { return time.Now() }
-
 // NewQuota returns a counter over rdb that reads its ceilings from limits.
 func NewQuota(rdb goredis.Cmdable, limits ports.QuotaLimits, opts ...QuotaOption) *Quota {
-	q := &Quota{rdb: rdb, src: limits, clock: systemClock{}, ttl: defaultLimitsTTL,
+	q := &Quota{rdb: rdb, src: limits, clock: ports.SystemClock{}, ttl: defaultLimitsTTL,
 		onError: func(string, error) {}, cache: map[domain.QuotaKey]cachedLimits{}}
 	for _, opt := range opts {
 		opt(q)

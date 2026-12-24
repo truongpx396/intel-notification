@@ -41,6 +41,7 @@ import (
 	"github.com/truongpx396/intel-notification/adapters/driving/grpcserver"
 	"github.com/truongpx396/intel-notification/adapters/driving/httpapi"
 	"github.com/truongpx396/intel-notification/adapters/driving/natsingest"
+	"github.com/truongpx396/intel-notification/adapters/driving/route"
 	"github.com/truongpx396/intel-notification/app"
 	"github.com/truongpx396/intel-notification/domain"
 	"github.com/truongpx396/intel-notification/migrations"
@@ -73,10 +74,6 @@ type namedLoop struct {
 	name string
 	run  func(context.Context) error
 }
-
-type systemClock struct{}
-
-func (systemClock) Now() time.Time { return time.Now() }
 
 // MetricsAddr is where /metrics is served, once Build has returned; empty when it is off.
 func (s *Service) MetricsAddr() string {
@@ -160,7 +157,7 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (*Service, error) 
 	}
 	pg := postgres.NewAll(pool, pgOpts...)
 	topics := cache.NewTopics(pg.Topics, pg.Topics, catalogTTL)
-	var clock ports.Clock = systemClock{}
+	var clock ports.Clock = ports.SystemClock{}
 	fault := func(what string) func(error) {
 		return func(err error) { log.Error(what, "error", err.Error()) }
 	}
@@ -263,7 +260,7 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (*Service, error) 
 
 	// -- the surfaces
 	if cfg.Role != "worker" {
-		if err := s.surfaces(ctx, pg, topics, channels, stream, precheck, quota, audience, signer, clock, waker, metrics); err != nil {
+		if err := s.surfaces(ctx, pg, topics, channels, stream, precheck, quota, audience, signer, clock, waker, metrics, resolver, fault); err != nil {
 			return nil, err
 		}
 	}
@@ -480,12 +477,10 @@ func smtpAuth(sp providers.Spec) (smtp.Auth, error) {
 
 // surfaces builds the REST and gRPC servers and binds their listeners.
 func (s *Service) surfaces(ctx context.Context, pg *postgres.All, topics *cache.Topics, channels ports.ChannelRegistry, stream *redis.Stream,
-	precheck ports.PreCheck, quota ports.QuotaCounter, audience ports.AudienceResolver, signer *domain.UnsubscribeSigner, clock ports.Clock, waker ports.Waker, metrics ports.Metrics) error {
+	precheck ports.PreCheck, quota ports.QuotaCounter, audience ports.AudienceResolver, signer *domain.UnsubscribeSigner, clock ports.Clock, waker ports.Waker, metrics ports.Metrics,
+	resolver ports.SecretResolver, fault func(string) func(error)) error {
 	cfg, log := s.cfg, s.log
 	engine := cfg.Engine.WithDefaults()
-	fault := func(what string) func(error) {
-		return func(err error) { log.Error(what, "error", err.Error()) }
-	}
 
 	// One Notifier per realm a producer is bound to: its realm is its configuration (NR-009), and the call
 	// picks the engine by the realm its caller is bound to.
@@ -502,7 +497,7 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, topics *cache.
 		}
 		notifiers[realm] = n
 	}
-	route := auth.Route(notifiers)
+	pick := auth.Route(notifiers)
 	if cfg.NATSURL != "" {
 		if err := s.ingest(ctx, notifiers, pg.Poison); err != nil {
 			return err
@@ -542,7 +537,6 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, topics *cache.
 	recipientOpts = append(recipientOpts, auth.WithRefusalHandler(func(err error) { log.Info("recipient token refused", "reason", err.Error()) }))
 	recipients := auth.NewRecipients(keys, recipientOpts...)
 
-	resolver := secrets.New()
 	tokens := map[string]domain.Realm{}
 	for _, ot := range cfg.OperatorTokens {
 		token, err := resolver.Resolve(ctx, ot.Ref)
@@ -558,7 +552,7 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, topics *cache.
 
 	// -- REST
 	httpDeps := httpapi.Deps{
-		Inbox: inbox, Notifier: &auth.RoutedNotifier{Route: route}, Admin: admin, Catalog: catalogPort, Stream: stream,
+		Inbox: inbox, Notifier: &route.Notifier{Route: pick}, Admin: admin, Catalog: catalogPort, Stream: stream,
 		Identify: recipients.Identify,
 		Ready: []httpapi.Check{
 			{Name: "postgres", Run: s.pool.Ping},
@@ -620,7 +614,7 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, topics *cache.
 		serverOpts = append(serverOpts, grpc.Creds(creds))
 	}
 	s.grpcSrv = grpc.NewServer(serverOpts...)
-	grpcserver.NewRouted(route, grpcserver.WithErrorHandler(fault("grpc producer"))).Register(s.grpcSrv)
+	grpcserver.NewRouted(pick, grpcserver.WithErrorHandler(fault("grpc producer"))).Register(s.grpcSrv)
 	grpcserver.NewCatalog(catalogPort, adminPort, auth.RealmOf, grpcserver.WithCatalogErrorHandler(fault("grpc catalog"))).Register(s.grpcSrv)
 	s.health = health.NewServer() // SERVING until the shutdown turns it
 	healthpb.RegisterHealthServer(s.grpcSrv, s.health)

@@ -113,7 +113,7 @@ func WithRetireLockTimeout(d time.Duration) Option {
 }
 
 func newSettings(opts []Option) settings {
-	s := settings{clock: systemClock{}, retireLock: defaultRetireLockTimeout, defaultLocale: "en"}
+	s := settings{clock: ports.SystemClock{}, retireLock: defaultRetireLockTimeout, defaultLocale: "en"}
 	for _, opt := range opts {
 		opt(&s)
 	}
@@ -135,11 +135,6 @@ func (s *Store) ddl() *pgxpool.Pool {
 func New(pool *pgxpool.Pool, opts ...Option) *Store {
 	return &Store{pool: pool, settings: newSettings(opts)}
 }
-
-// systemClock is the default ports.Clock.
-type systemClock struct{}
-
-func (systemClock) Now() time.Time { return time.Now() }
 
 // querier is what both a pool and a transaction offer, so a helper can run in
 // either.

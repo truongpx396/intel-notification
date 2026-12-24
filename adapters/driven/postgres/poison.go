@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -50,7 +51,7 @@ func (s *Store) RecordPoison(ctx context.Context, m domain.PoisonMessage) error 
 			body, truncated = body[:maxPoisonBody], true
 		}
 		text := string(body)
-		if !utf8.Valid(body) || containsNUL(body) {
+		if !utf8.Valid(body) || bytes.IndexByte(body, 0) >= 0 {
 			text, encoding = base64.StdEncoding.EncodeToString(body), "base64"
 		}
 		kept["body"], kept["body_encoding"], kept["truncated"] = text, encoding, truncated
@@ -80,13 +81,4 @@ func (s *Store) RecordPoison(ctx context.Context, m domain.PoisonMessage) error 
 		return fmt.Errorf("record poison: %w", err)
 	}
 	return nil
-}
-
-func containsNUL(b []byte) bool {
-	for _, c := range b {
-		if c == 0 {
-			return true
-		}
-	}
-	return false
 }

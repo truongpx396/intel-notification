@@ -111,10 +111,6 @@ func WithAllowHTTP() Option { return func(c *Channel) { c.allowHTTP = true } }
 // service.
 func WithAllowPrivateNetworks() Option { return func(c *Channel) { c.allowPrivate = true } }
 
-type systemClock struct{}
-
-func (systemClock) Now() time.Time { return time.Now() }
-
 // New returns a webhook channel that signs every request with secret. The secret reaches
 // it by the host's wiring (a channel_providers row's secret_ref), never from this
 // package's configuration. An unsigned webhook cannot be told from a forged one, so a
@@ -123,7 +119,7 @@ func New(secret string, opts ...Option) (*Channel, error) {
 	if secret == "" {
 		return nil, errors.New("webhook: a signing secret is required: an unsigned webhook cannot be told from a forged one")
 	}
-	c := &Channel{kind: "webhook", secret: secret, timeout: defaultTimeout, clock: systemClock{}}
+	c := &Channel{kind: "webhook", secret: secret, timeout: defaultTimeout, clock: ports.SystemClock{}}
 	for _, opt := range opts {
 		opt(c)
 	}
