@@ -31,6 +31,7 @@ import (
 	natscontainer "github.com/testcontainers/testcontainers-go/modules/nats"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
 	"github.com/truongpx396/intel-notification/adapters/driving/grpcclient"
 	"github.com/truongpx396/intel-notification/domain"
@@ -966,5 +967,45 @@ func TestShutdownEndsStreamsAndLetsACallInFlightFinish(t *testing.T) {
 	}
 	if took := time.Since(start); took > 8*time.Second {
 		t.Errorf("the service took %v to stop with a stream open, want it to end the stream and stop", took)
+	}
+}
+
+// R-07. A load balancer asks grpc.health.v1, with no credentials of a producer, and is told when the
+// service is on its way out.
+func TestGRPCHealthNeedsNoCredentialsAndTurnsNotServingAtShutdown(t *testing.T) {
+	t.Parallel()
+	w := startService(t, false)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	conn, err := grpc.NewClient(w.svc.GRPCAddr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	health := healthpb.NewHealthClient(conn)
+
+	got, err := health.Check(ctx, &healthpb.HealthCheckRequest{})
+	if err != nil || got.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+		t.Fatalf("Check = %v, %v, want SERVING", got, err)
+	}
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	defer stopWatch()
+	watch, err := health.Watch(watchCtx, &healthpb.HealthCheckRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first, err := watch.Recv(); err != nil || first.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+		t.Fatalf("the watch began %v, %v, want SERVING", first, err)
+	}
+	w.stop()
+	if next, err := watch.Recv(); err != nil || next.GetStatus() != healthpb.HealthCheckResponse_NOT_SERVING {
+		t.Fatalf("after the stop the watch said %v, %v, want NOT_SERVING", next, err)
+	}
+	stopWatch() // a watcher that stays would hold the graceful stop to its grace
+	select {
+	case err := <-w.done:
+		w.done <- err // the cleanup reads it too
+	case <-time.After(30 * time.Second):
+		t.Fatal("the service did not stop")
 	}
 }
