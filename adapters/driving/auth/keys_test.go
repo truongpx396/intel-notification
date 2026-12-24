@@ -2,6 +2,7 @@ package auth_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -24,11 +25,12 @@ type host struct {
 	docs map[string][]byte // by path
 	code map[string]int
 	hits map[string]*atomic.Int64
+	held map[string]chan struct{} // a path that answers only once its channel closes
 }
 
 func newHost(t *testing.T) *host {
 	t.Helper()
-	h := &host{docs: map[string][]byte{}, code: map[string]int{}, hits: map[string]*atomic.Int64{}}
+	h := &host{docs: map[string][]byte{}, code: map[string]int{}, hits: map[string]*atomic.Int64{}, held: map[string]chan struct{}{}}
 	h.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.mu.Lock()
 		doc, code, counter := h.docs[r.URL.Path], h.code[r.URL.Path], h.hits[r.URL.Path]
@@ -38,6 +40,15 @@ func newHost(t *testing.T) *host {
 			return
 		}
 		counter.Add(1)
+		h.mu.Lock()
+		held := h.held[r.URL.Path]
+		h.mu.Unlock()
+		if held != nil {
+			<-held
+			h.mu.Lock()
+			doc, code = h.docs[r.URL.Path], h.code[r.URL.Path]
+			h.mu.Unlock()
+		}
 		if code == 302 {
 			http.Redirect(w, r, "/elsewhere", http.StatusFound)
 			return
@@ -65,6 +76,34 @@ func (h *host) fail(path string, code int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.code[path] = code
+}
+
+// hold makes path answer only once release is called, which the test's end does too.
+func (h *host) hold(t *testing.T, path string) (release func()) {
+	t.Helper()
+	ch := make(chan struct{})
+	h.mu.Lock()
+	h.held[path] = ch
+	h.mu.Unlock()
+	release = sync.OnceFunc(func() {
+		h.mu.Lock()
+		delete(h.held, path)
+		h.mu.Unlock()
+		close(ch)
+	})
+	t.Cleanup(release)
+	return release
+}
+
+// waitFetches waits until path has been asked for n times: a refresh happens beside the caller.
+func (h *host) waitFetches(t *testing.T, path string, n int64) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); h.fetches(path) < n; {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d fetches of %s, want %d", h.fetches(path), path, n)
+		}
+		<-time.After(5 * time.Millisecond)
+	}
 }
 
 func (h *host) fetches(path string) int64 {
@@ -133,9 +172,7 @@ func TestKeysAreFetchedOnFirstUseAndKept(t *testing.T) {
 	if _, err := k.For(t.Context(), "alpha"); err != nil {
 		t.Fatal(err)
 	}
-	if n := h.fetches("/alpha.json"); n != 2 {
-		t.Fatalf("%d fetches after the ttl, want 2: a rotated key is picked up", n)
-	}
+	h.waitFetches(t, "/alpha.json", 2) // a rotated key is picked up, beside the request that found the set old
 }
 
 func TestAHostWhoseEndpointBlinksDoesNotSignEveryoneOut(t *testing.T) {
@@ -318,5 +355,109 @@ func TestNewKeysRefusesAURLThatCannotWork(t *testing.T) {
 	}
 	if k, err := auth.NewKeys(map[domain.Realm]string{"beta": "https://h.example/b", "alpha": "https://h.example/a"}); err != nil || len(k.Realms()) != 2 || k.Realms()[0] != "alpha" {
 		t.Errorf("NewKeys = %v, %v, want the realms, sorted", k.Realms(), err)
+	}
+}
+
+// within runs f and fails the test if it has not returned in three seconds, which is sooner than the
+// keys' own client gives up on a host.
+func within[T any](t *testing.T, why string, f func() T) T {
+	t.Helper()
+	done := make(chan T, 1)
+	go func() { done <- f() }()
+	select {
+	case v := <-done:
+		return v
+	case <-time.After(3 * time.Second):
+		t.Fatal(why)
+		var zero T
+		return zero
+	}
+}
+
+// R-11. A set that is old is still served while it is fetched again, and one fetch serves everyone: a
+// host's slow endpoint must not hold up every request of its realm when the ttl lapses.
+func TestACachedSetIsServedWhileItIsRefreshed(t *testing.T) {
+	t.Parallel()
+	h, clk := newHost(t), newClock()
+	old, rotated := notifytest.NewTokenSigner("old"), notifytest.NewTokenSigner("new")
+	h.serve("/alpha.json", notifytest.JWKS(old))
+	k := keysFor(t, h, clk)
+	if _, err := k.For(t.Context(), "alpha"); err != nil {
+		t.Fatal(err)
+	}
+	release := h.hold(t, "/alpha.json")
+	h.serve("/alpha.json", notifytest.JWKS(old, rotated))
+	clk.Advance(11 * time.Minute)
+	for range 8 {
+		set := within(t, "a request waited for the refresh with a set already held", func() domain.KeySet {
+			set, err := k.For(context.Background(), "alpha")
+			if err != nil {
+				t.Error(err)
+			}
+			return set
+		})
+		if !set.Has("old") || set.Has("new") {
+			t.Fatalf("served old=%v new=%v during the refresh, want the set held", set.Has("old"), set.Has("new"))
+		}
+	}
+	h.waitFetches(t, "/alpha.json", 2)
+
+	// A token naming a key the held set lacks waits for the fetch in progress, and uses what it brought.
+	named := make(chan domain.KeySet, 1)
+	go func() {
+		set, _, err := k.Refetch(context.Background(), "alpha")
+		if err != nil {
+			t.Error(err)
+		}
+		named <- set
+	}()
+	release()
+	select {
+	case set := <-named:
+		if !set.Has("new") {
+			t.Error("the refetch came back without the key the refresh in progress was bringing")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the refetch did not return")
+	}
+	if n := h.fetches("/alpha.json"); n != 2 {
+		t.Errorf("%d fetches, want 2: one refresh serves everyone", n)
+	}
+}
+
+// A request that gives up does not take the fetch with it: the fetch is nobody's request, and its failure
+// would otherwise keep the realm from being asked again for a whole interval.
+func TestACancelledRequestDoesNotFailTheFetch(t *testing.T) {
+	t.Parallel()
+	h := newHost(t)
+	h.serve("/alpha.json", notifytest.JWKS(notifytest.NewTokenSigner("k1")))
+	release := h.hold(t, "/alpha.json")
+	k := keysFor(t, h, newClock())
+	ctx, cancel := context.WithCancel(t.Context())
+	errs := make(chan error, 1)
+	go func() {
+		_, err := k.For(ctx, "alpha")
+		errs <- err
+	}()
+	h.waitFetches(t, "/alpha.json", 1)
+	cancel()
+	select {
+	case err := <-errs:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("a cancelled request = %v, want context.Canceled", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a cancelled request went on waiting for the first fetch")
+	}
+	release()
+	set := within(t, "the fetch did not finish", func() domain.KeySet {
+		set, err := k.For(context.Background(), "alpha")
+		if err != nil {
+			t.Errorf("For after the cancelled request = %v, want the keys", err)
+		}
+		return set
+	})
+	if !set.Has("k1") || h.fetches("/alpha.json") != 1 {
+		t.Errorf("has k1=%v after %d fetches, want the one fetch to have succeeded", set.Has("k1"), h.fetches("/alpha.json"))
 	}
 }
