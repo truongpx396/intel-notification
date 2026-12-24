@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -587,5 +589,39 @@ func TestWebhookIsSafeForConcurrentUse(t *testing.T) {
 	}
 	if len(seen) != 16 {
 		t.Fatalf("%d distinct keys, want 16", len(seen))
+	}
+}
+
+// A channel that is replaced lets go of the connections it kept: Close drops the idle ones, and a send
+// that follows makes another.
+func TestCloseDropsTheConnectionsTheChannelKept(t *testing.T) {
+	t.Parallel()
+	var opened atomic.Int64
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			opened.Add(1)
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	ch := newChannel(t)
+	send := func() {
+		t.Helper()
+		if res, err := ch.Deliver(t.Context(), delivery(srv.URL)); err != nil || res.Outcome != domain.Delivered {
+			t.Fatalf("Deliver = %+v, %v", res, err)
+		}
+	}
+	send()
+	send()
+	if n := opened.Load(); n != 1 {
+		t.Fatalf("%d connections for two sends, want one kept", n)
+	}
+	if err := ch.Close(); err != nil {
+		t.Fatalf("Close = %v", err)
+	}
+	send()
+	if n := opened.Load(); n != 2 {
+		t.Errorf("%d connections after Close and a third send, want 2: the kept one was let go", n)
 	}
 }

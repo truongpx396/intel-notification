@@ -421,3 +421,6 @@ func transportDetail(err error, host string) string {
 	}
 	return fmt.Sprintf("POST to %s failed: %v", host, err)
 }
+
+// Close is a stub.
+func (c *Channel) Close() error { return nil }
