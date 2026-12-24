@@ -296,6 +296,55 @@ func TestTheOldestPendingBroadcastIsLeasedFirst(t *testing.T) {
 	}
 }
 
+// R-15: broadcasts take turns, so one with many pages does not hold back every broadcast created
+// after it. A broadcast that has just had a turn goes behind those that have had none since.
+func TestPendingBroadcastsTakeTurnsAPageAtATime(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	for i, key := range []string{"huge", "small"} {
+		e.createBroadcast(selector(key, "everyone"))
+		if _, err := e.db.Admin.Exec(t.Context(),
+			`UPDATE notification_broadcasts SET created_at = created_at + $2::int * interval '1 minute' WHERE idem_key = $1`, key, i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []string
+	for range 4 {
+		job := e.leaseBroadcast()
+		if job == nil {
+			t.Fatal("LeaseBroadcast = nil, want a pending broadcast")
+		}
+		got = append(got, job.Request.IdemKey)
+		if err := e.commit(job, pageOf(job.Request.IdemKey, fmt.Sprintf("u%d", len(got))), fmt.Sprintf("c%d", len(got)), false); err != nil {
+			t.Fatalf("CommitBroadcastPage: %v", err)
+		}
+	}
+	if want := []string{"huge", "small", "huge", "small"}; !slices.Equal(got, want) {
+		t.Fatalf("leased in the order %v, want %v: the broadcasts alternate", got, want)
+	}
+}
+
+// A page that is never committed has had its turn too: its broadcast waits behind the others
+// once the lease lapses, so a page that always fails does not starve them.
+func TestABroadcastWhosePageFailedWaitsBehindTheOthers(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	for i, key := range []string{"failing", "other"} {
+		e.createBroadcast(selector(key, "everyone"))
+		if _, err := e.db.Admin.Exec(t.Context(),
+			`UPDATE notification_broadcasts SET created_at = created_at + $2::int * interval '1 minute' WHERE idem_key = $1`, key, i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if job := e.leaseBroadcast(); job == nil || job.Request.IdemKey != "failing" {
+		t.Fatalf("leased %+v, want the oldest", job)
+	}
+	e.lapseBroadcastLeases()
+	if job := e.leaseBroadcast(); job == nil || job.Request.IdemKey != "other" {
+		t.Fatalf("leased %+v, want the broadcast that has had no turn", job)
+	}
+}
+
 // ------------------------------------------------------------ committing --
 
 // A page and the cursor's advance are one transaction: the notifications, their guards and

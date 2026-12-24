@@ -70,6 +70,16 @@ func (p *Preferences) Resolve(_ context.Context, id domain.Identity, topic domai
 	return domain.ResolvePreferences(topic, def, recipient, tenant), nil
 }
 
+// ResolveMany implements ports.PreferenceStore.
+func (p *Preferences) ResolveMany(context.Context, []domain.Identity, domain.Topic, domain.TopicDef) ([][]domain.ResolvedPreference, error) {
+	return nil, nil
+}
+
+// ScheduleMany implements ports.PreferenceStore.
+func (p *Preferences) ScheduleMany(context.Context, []domain.Identity) ([]domain.DeliverySchedule, error) {
+	return nil, nil
+}
+
 // Set upserts the recipient's choices, all or none. A pair not named is left as it
 // was, and a pair named twice takes the later.
 func (p *Preferences) Set(_ context.Context, id domain.Identity, prefs []domain.Preference) error {

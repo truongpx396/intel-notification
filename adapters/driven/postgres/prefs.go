@@ -86,6 +86,16 @@ func (p *Preferences) Resolve(ctx context.Context, id domain.Identity, topic dom
 	return domain.ResolvePreferences(topic, def, recipient, tenant), nil
 }
 
+// ResolveMany implements ports.PreferenceStore.
+func (p *Preferences) ResolveMany(context.Context, []domain.Identity, domain.Topic, domain.TopicDef) ([][]domain.ResolvedPreference, error) {
+	return nil, nil
+}
+
+// ScheduleMany implements ports.PreferenceStore.
+func (p *Preferences) ScheduleMany(context.Context, []domain.Identity) ([]domain.DeliverySchedule, error) {
+	return nil, nil
+}
+
 // setPrefsSQL upserts a call's pairs in one statement: $7-$9 are parallel arrays,
 // one entry per pair, with no pair twice.
 const setPrefsSQL = `
