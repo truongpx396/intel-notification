@@ -123,6 +123,14 @@ removed, conditional comments included.
 
 ## 5. Wire the driven ports (library mode)
 
+Apply the schema first, over a connection of its own, and check it where your host starts
+([D61](../specs/001-notification-core/design-decisions.md#d61)):
+
+```go
+if _, err := migrations.Apply(ctx, conn); err != nil { … } // or `notifyd migrate` as the owner role
+if err := migrations.Check(ctx, pool); err != nil { … }    // behind, ahead or changed
+```
+
 ```go
 pg := postgres.NewAll(pool)
 eng, err := app.New(cfg, app.Deps{
@@ -183,7 +191,7 @@ selectors; without it only an inline list of at most `MaxInlineRecipients` is ac
 
 ## 8. Service mode, end to end, from any language
 
-1. Get a producer credential bound to your realm.
+1. Apply the schema with `notifyd migrate`, and get a producer credential bound to your realm.
 2. `Catalog.UpsertTopic` for each topic; `Catalog.PutTemplate` + `ActivateTemplate` for each
    (topic, channel, locale).
 3. `Catalog.PutAddresses` whenever a user's email, phone or devices change.

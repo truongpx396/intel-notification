@@ -66,6 +66,16 @@ If you change a job's interval (`WithJobInterval`, `WithFlushInterval`), scale i
 or the lease's floor of 30 s plus the interval for `digest_flush`. The same threshold serves both alarms. A job
 that has never finished has a null `last_finished_at`, which the failing alarm counts as old.
 
+## The schema
+
+`notifyd migrate` applies what the database does not have, with `NOTIFY_PG_DSN` alone, as the role that owns the
+schema, over a direct connection (not a pooler that works by transaction: the runner holds a session advisory lock).
+It is safe to run again, and from several places at once. Run it before the new binary is rolled out; `notifyd`
+refuses to start against a database that is behind its build or whose applied files are not its build's
+([D61](../specs/001-notification-core/design-decisions.md#d61)). Migrations only go forward, so to roll a binary back
+after one, start the old binary with `NOTIFY_ALLOW_NEWER_SCHEMA=true`; new migrations are written so that the version
+before still works against them.
+
 ## Metrics
 
 `notifyd` serves Prometheus series at `/metrics` on `NOTIFY_METRICS_ADDR` (`:9100`, or `off`), a listener of its

@@ -10,10 +10,16 @@ owner, the role a worker actually uses.
 | `0002_channels_delivery.sql` | Hashed per-channel suppressions; dead letters (genuine failures only, partitioned); sealing digest windows; quotas with a realm-wide default |
 | `0003_catalog_compliance.sql` | The data-backed ports: topics, versioned templates, recipient addresses (RLS), channel providers (credentials by reference); the erasure record |
 | `migrations.go` | Embeds the `.sql` files (`migrations.FS`), so a host, the service binary and the integration tests apply the same schema |
+| `migrate.go` | The runner: `Apply` brings a database to this schema and records each file with its checksum, `Check` says whether it is there ([D61](../specs/001-notification-core/design-decisions.md#d61)) |
+
+`notifyd migrate` runs the runner; a library host calls `migrations.Apply(ctx, conn)`. A new file is named
+with the next version number, and opens and closes its own transaction with a `BEGIN;` and `COMMIT;` line
+of its own, which the runner takes over so that the file commits with its record.
 
 These files were rewritten in place during the architecture review rather than amended by new
 migrations, because nothing had been deployed from them. From the first tagged release on, a merged
-migration is immutable and every change is a new file.
+migration is immutable and every change is a new file. A database built before then from files that
+have since been rewritten is refused as changed, and is rebuilt.
 
 ## Why the schema looks the way it does
 

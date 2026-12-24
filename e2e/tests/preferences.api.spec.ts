@@ -3,7 +3,7 @@ import { eventually, expect, Inbox, notify, test } from '../support/fixtures.js'
 // NR-011, NR-012, NR-015, D26, D30 (rest-api.md § Preferences and schedule).
 //
 // Enabled with T047a's first step: the REST surface (T044) and service mode (T049, T049a) exist, and the
-// compose stack seeds the topics this spec sends on (deploy/initdb/30-local-topics.sh).
+// compose stack seeds the topics this spec sends on (deploy/seed/30-local-topics.sh).
 test.describe('preferences over REST', () => {
   test('each preference reports where its value came from', async ({ request, recipients }) => {
     const inbox = new Inbox(request, recipients.in(recipients.tenant()));

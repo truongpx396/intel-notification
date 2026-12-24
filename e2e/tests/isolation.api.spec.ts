@@ -4,7 +4,7 @@ import { eventually, expect, Inbox, notify, test } from '../support/fixtures.js'
 // recipient's, tenant's or realm's notification (rest-api.md § Observable assertions).
 //
 // Enabled with T047a's first step: the REST surface (T044) and service mode (T049, T049a) exist, and the
-// compose stack seeds the topics this spec sends on (deploy/initdb/30-local-topics.sh).
+// compose stack seeds the topics this spec sends on (deploy/seed/30-local-topics.sh).
 test.describe('recipient isolation over REST', () => {
   test('the same recipient id in two tenants sees only its own tenant', async ({ request, recipients }) => {
     const w1 = recipients.tenant('w1');

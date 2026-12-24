@@ -16,7 +16,7 @@ Four kinds of entry carry a tag:
 - **measured** comes from running the system rather than reading it: D38, and the amendments marked on
   D19 and D20. Each states what was run and what was not.
 - **built** comes from implementing a stage and finding the specification silent where the code had to
-  choose: D39–D60. Each names the test that holds the choice, so a later reader can tell what was
+  choose: D39–D61. Each names the test that holds the choice, so a later reader can tell what was
   decided from what merely happened.
 
 Every entry that claims a property names the test that asserts it: a schema test (`TEST n` in
@@ -1734,6 +1734,34 @@ filters a `javascript:` URL in an `href` to `#ZgotmplZ`.
 Held by `TestAnHTMLBodyEscapesWhatTheDataCarries`, `TestTheFallbackCopyIsEscapedForAnHTMLChannel`,
 `TestCatalogRefusesAnHTMLTemplateThatCannotBeEscaped` and
 `TestEmailDeclaresWhatItIsAndTakesItsDedupFromTheProvider`.
+
+## D61 — A schema is applied by a runner that records it, and a binary runs only against its own · *built*
+
+**Decision.** `migrations.Apply` brings a database to the schema the build embeds. It keeps
+`notify_schema_migrations(version, name, checksum, applied_at)`, holds a PostgreSQL advisory lock for the run so
+replicas that migrate at once apply each file once, and commits each file together with its record, so a run that
+fails leaves the database at the last file that succeeded. `notifyd migrate` runs it, with `NOTIFY_PG_DSN` alone;
+the role that runs it owns what it creates, and the connection is its own session, not one borrowed from a pooler
+that works by transaction. `notifyd` checks the record as it starts, and refuses a database that is behind the
+build, or whose applied files are not the build's (another checksum or name), or that a newer build has migrated.
+`NOTIFY_ALLOW_NEWER_SCHEMA` starts it against a newer one, which is how a binary is rolled back: migrations only go
+forward. A library host calls `migrations.Apply` and `migrations.Check` itself.
+
+**Alternative.** The first boot of a database applied the files with `psql`, with no record.
+
+**What goes wrong without it.** After the first `v*` tag a migration is immutable and every change is a new file,
+and nothing would apply `0004_*.sql` to a live database, so the first upgrade is by hand. A binary that meets a
+schema without its new table fails on the first request that needs it, not as it starts, and one that was changed
+by hand since it was applied is a schema nobody tested.
+
+**What it costs.** A database built from a pre-release checkout, whose files were rewritten in place, is refused as
+changed and has to be rebuilt, and so is one built without the runner. The service cannot start until `migrate` has
+run.
+
+Held by `TestApplyBringsAnEmptyDatabaseToTheSchemaOnce`, `TestAnAppliedMigrationThatIsNotThisBuildsIsRefused`,
+`TestTwoRunnersApplyEachMigrationOnce`, `TestAFailedMigrationLeavesNothingBehind`,
+`TestASchemaWithNoRecordIsNotAppliedOver`, `TestTheServiceRefusesASchemaThatIsNotItsOwn` and
+`TestTheMigrateCommandBuildsTheSchema`.
 
 ## Open decisions
 

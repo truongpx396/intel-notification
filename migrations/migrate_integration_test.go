@@ -136,26 +136,36 @@ func TestTwoRunnersApplyEachMigrationOnce(t *testing.T) {
 	}
 }
 
-// A file that fails half way leaves nothing of itself, and no record of itself, so the next run
-// applies it whole.
+// A file and its record commit together: a file that fails, or whose record cannot be written, leaves
+// nothing of itself, so the next run applies it whole.
 func TestAFailedMigrationLeavesNothingBehind(t *testing.T) {
 	t.Parallel()
-	db := pgtest.NewBare(t)
-	files := fstest.MapFS{
-		"0001_ok.sql":  {Data: []byte("-- ok\nBEGIN;\nCREATE TABLE one (n int);\nCOMMIT;\n")},
-		"0002_bad.sql": {Data: []byte("-- bad\nBEGIN;\nCREATE TABLE two (n int);\nSELECT nothing_of_the_sort();\nCOMMIT;\n")},
+	cases := []struct{ name, second string }{
+		{"a statement that fails half way", "CREATE TABLE two (n int);\nSELECT nothing_of_the_sort();"},
+		// The record is taken, so writing it fails after the file has run.
+		{"a record that cannot be written", "CREATE TABLE two (n int);\nINSERT INTO notify_schema_migrations (version, name, checksum) VALUES (2, 'x', 'x');"},
 	}
-	applied, err := migrations.ApplyFS(t.Context(), conn(t, db), files)
-	if err == nil || !strings.Contains(err.Error(), "0002_bad.sql") || !slices.Equal(applied, []string{"0001_ok.sql"}) {
-		t.Fatalf("Apply = %v, %v, want the first applied and the second named in the fault", applied, err)
-	}
-	var two *string
-	var rows int
-	if err := db.Admin.QueryRow(t.Context(), `SELECT to_regclass('two')::text, (SELECT count(*) FROM notify_schema_migrations)`).Scan(&two, &rows); err != nil {
-		t.Fatal(err)
-	}
-	if two != nil || rows != 1 {
-		t.Errorf("table two = %v, %d records, want neither the table nor a record of it", two, rows)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			db := pgtest.NewBare(t)
+			files := fstest.MapFS{
+				"0001_ok.sql":  {Data: []byte("-- ok\nBEGIN;\nCREATE TABLE one (n int);\nCOMMIT;\n")},
+				"0002_bad.sql": {Data: []byte("-- bad\nBEGIN;\n" + tc.second + "\nCOMMIT;\n")},
+			}
+			applied, err := migrations.ApplyFS(t.Context(), conn(t, db), files)
+			if err == nil || !strings.Contains(err.Error(), "0002_bad.sql") || !slices.Equal(applied, []string{"0001_ok.sql"}) {
+				t.Fatalf("Apply = %v, %v, want the first applied and the second named in the fault", applied, err)
+			}
+			var two *string
+			var rows int
+			if err := db.Admin.QueryRow(t.Context(), `SELECT to_regclass('two')::text, (SELECT count(*) FROM notify_schema_migrations)`).Scan(&two, &rows); err != nil {
+				t.Fatal(err)
+			}
+			if two != nil || rows != 1 {
+				t.Errorf("table two = %v, %d records, want neither the table nor a record of it", two, rows)
+			}
+		})
 	}
 }
 

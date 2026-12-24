@@ -63,7 +63,8 @@ type Config struct {
 	// AllowPrivilegedRole lets the service run as a role that bypasses row-level security. It exists for a
 	// throwaway development database and nothing else: with it, tenant isolation is not held.
 	AllowPrivilegedRole bool
-	// AllowNewerSchema is a stub.
+	// AllowNewerSchema starts the service against a database a newer build has migrated, which is how a
+	// binary is rolled back: migrations only go forward.
 	AllowNewerSchema bool
 }
 
@@ -174,6 +175,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	c.AllowInsecureHTTP = flag("NOTIFY_ALLOW_INSECURE_HTTP")
 	c.DirectoryTLS = !flag("NOTIFY_DIRECTORY_INSECURE")
 	c.AllowPrivilegedRole = flag("NOTIFY_ALLOW_PRIVILEGED_DB_ROLE")
+	c.AllowNewerSchema = flag("NOTIFY_ALLOW_NEWER_SCHEMA")
 	c.RecipientAud = str("NOTIFY_RECIPIENT_AUDIENCE", "")
 	c.ProducerAud = str("NOTIFY_PRODUCER_AUDIENCE", "")
 	c.NATSURL = str("NOTIFY_INGEST_NATS_URL", "")

@@ -40,6 +40,7 @@ import (
 	"github.com/truongpx396/intel-notification/adapters/driving/natsingest"
 	"github.com/truongpx396/intel-notification/app"
 	"github.com/truongpx396/intel-notification/domain"
+	"github.com/truongpx396/intel-notification/migrations"
 	"github.com/truongpx396/intel-notification/ports"
 )
 
@@ -122,6 +123,9 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (*Service, error) 
 		return nil, fmt.Errorf("no answer from PostgreSQL: %w", err)
 	}
 	if err := s.checkRole(ctx); err != nil {
+		return nil, err
+	}
+	if err := s.checkSchema(ctx); err != nil {
 		return nil, err
 	}
 	redisOpt, err := goredis.ParseURL(cfg.Engine.RedisURL)
@@ -281,6 +285,21 @@ func (s *Service) checkRole(ctx context.Context) error {
 		return nil
 	}
 	return fmt.Errorf("the database role %q is a superuser or bypasses row-level security, so the schema's tenant isolation would not hold: connect as the table owner (a role with neither), or set NOTIFY_ALLOW_PRIVILEGED_DB_ROLE for a throwaway development database", name)
+}
+
+// checkSchema refuses a database whose schema is not the one this build carries (D61): a missing table or
+// policy is found here and not by the request that needs it. A database a newer build migrated is refused
+// too, unless the operator says to start anyway.
+func (s *Service) checkSchema(ctx context.Context) error {
+	err := migrations.Check(ctx, s.pool)
+	if errors.Is(err, migrations.ErrAhead) && s.cfg.AllowNewerSchema {
+		s.log.Warn("the database is ahead of this build: started because NOTIFY_ALLOW_NEWER_SCHEMA is set", "error", err.Error())
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("the database schema: %w", err)
+	}
+	return nil
 }
 
 // listener is the LISTEN end of the dispatcher's wakeups, when the configuration asks for one.

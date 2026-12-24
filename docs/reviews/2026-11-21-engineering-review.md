@@ -426,7 +426,7 @@ Suggested order: R-05 (minutes), R-02, R-03, R-04, R-01, R-06, R-07, R-17 (befor
 **There is no way to apply a migration to a live database.** · Operations · Medium · needs a decision
 
 - **Where:** [deploy/Dockerfile](../../deploy/Dockerfile) ("applied by the database's first boot"),
-  [deploy/initdb/10-schema.sh](../../deploy/initdb/10-schema.sh), [migrations/](../../migrations/).
+  `deploy/initdb/10-schema.sh` (now [10-role.sh](../../deploy/initdb/10-role.sh)), [migrations/](../../migrations/).
 - **Problem:** migrations are applied once by `initdb` on an empty volume, with no version table. After the
   first `v*` tag migrations become immutable and every change is a new file (CLAUDE.md), but no tool would
   apply `0004_*.sql` to an existing database, and nothing tells a binary that the schema is behind it.

@@ -15,8 +15,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/notifyd ./cmd/noti
 FROM gcr.io/distroless/static-debian13:nonroot
 WORKDIR /
 COPY --from=build /out/notifyd /notifyd
-COPY --from=build /src/migrations /migrations
-# The migrations are applied by the database's first boot (deploy/initdb), not by this process.
+# The migrations are embedded in the binary: `notifyd migrate` applies them.
 USER nonroot:nonroot
 EXPOSE 8080 9090
 # 8080 REST (recipient-facing), 9090 gRPC (producer-facing).
