@@ -1957,6 +1957,13 @@ by restoring the stub (`retire-stub`), because the tests were written while Dock
 | 2026-12-24 | R-23 | a signed scope comes back as it went in | `Sign` takes strings that are not UTF-8 | Killed by `FuzzUnsubscribeRoundTrip` | `fuzz_test.go`: Verify(Sign(w\xff)) = w\ufffd |
 | 2026-12-24 | R-23 | the webhook fuzz target sees an unchecked signature | any decodable `v1` field verifies | Killed by `FuzzResendVerify` | `resendhook_fuzz_test.go`: verified with a signature that signs none of them |
 | 2026-12-24 | R-23 | the bus fuzz target sees a tenant the subject does not name | the tenant token is not compared | Killed by `FuzzDecode` | `decode_fuzz_test.go`: read tenant w2 for w1's token |
+| 2026-12-24 | R-24 | an smtp row with a username signs in | the factory drops the sign-in | Killed by `TestAnSMTPProviderRowSignsInToItsRelayOverTLS` | `smtp_factory_test.go`: the relay saw no AUTH over TLS |
+| 2026-12-24 | R-24 | a password is never sent without required TLS | `require_tls` not checked | Killed by `TestAnSMTPProviderRowThatCannotAuthenticateSafelyIsRefused` | factory = <nil>, want a refusal that says "require_tls" |
+| 2026-12-24 | R-24 | a credential with no username is not ignored | the row is built without sign-in | Killed by the same | factory = <nil>, want a refusal that says "username" |
+| 2026-12-24 | R-24 | a username with no password is not ignored | the row is built without sign-in | Killed by the same | factory = <nil>, want a refusal that says "secret_ref" |
+| 2026-12-24 | R-24 | a username that is not text is refused | only an empty text is refused | SURVIVED the first run: with a secret, a later case refused it for another reason | the test now asks for that reason and has a row with no secret |
+| 2026-12-24 | R-24 | a username that is not text is refused | the same, with the stronger test | Killed by the same | factory = <nil>, want a refusal that says "non-empty string" |
+| 2026-12-24 | R-24 | a relay's echo of the credential reaches no error | the AUTH refusal keeps the relay's words | Killed by `TestSMTPAnAuthRefusalDoesNotRepeatWhatTheRelayEchoed` | `smtp_test.go`: the error repeats the relay's echo of the credential |
 
 **Stage 11 (T048–T052), how the rows above were made.** Each row was run: the change was made to the committed file, the
 named suite run, the failure read, and the file restored. A row marked **SURVIVED** is a gap that was found and closed (and has a

@@ -61,7 +61,8 @@ func TestAnSMTPProviderRowThatCannotAuthenticateSafelyIsRefused(t *testing.T) {
 		{"a username and no secret", with(map[string]any{"username": "u", "require_tls": true}), "", "secret_ref"},
 		{"a secret and no username", with(map[string]any{"require_tls": true}), "hunter2", "username"},
 		{"credentials without require_tls", with(map[string]any{"username": "u"}), "hunter2", "require_tls"},
-		{"a username that is not text", with(map[string]any{"username": 7, "require_tls": true}), "hunter2", "username"},
+		{"a username that is not text", with(map[string]any{"username": 7, "require_tls": true}), "hunter2", "non-empty string"},
+		{"a username that is not text and no secret", with(map[string]any{"username": 7}), "", "non-empty string"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

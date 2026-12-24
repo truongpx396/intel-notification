@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/smtp"
 	"os"
 	"slices"
 	"strings"
@@ -417,6 +418,13 @@ func providerFactories(links email.UnsubscribeLinks, extra ...email.SMTPOption) 
 			if flag(sp.Config, "require_tls") {
 				opts = append(opts, email.WithSMTPRequireTLS())
 			}
+			auth, err := smtpAuth(sp)
+			if err != nil {
+				return nil, err
+			}
+			if auth != nil {
+				opts = append(opts, email.WithSMTPAuth(auth))
+			}
 			mailer, err := email.NewSMTP(str(sp.Config, "addr"), str(sp.Config, "from"), opts...)
 			if err != nil {
 				return nil, err
@@ -441,6 +449,33 @@ func providerFactories(links email.UnsubscribeLinks, extra ...email.SMTPOption) 
 			return webhook.New(sp.Secret)
 		},
 	}
+}
+
+// smtpAuth is how an smtp row signs in to its relay: config.username with the row's credential as the
+// password, or neither. It is refused without require_tls, so a network that strips the STARTTLS offer
+// gets nothing: net/smtp itself would send the password in clear to a relay it takes for local.
+func smtpAuth(sp providers.Spec) (smtp.Auth, error) {
+	value, given := sp.Config["username"]
+	username, isText := value.(string)
+	switch {
+	case given && (!isText || username == ""):
+		return nil, errors.New("config.username must be a non-empty string")
+	case username == "" && sp.Secret == "":
+		return nil, nil
+	case username == "":
+		return nil, errors.New("the row has a secret_ref and no config.username to sign in with")
+	case sp.Secret == "":
+		return nil, errors.New("config.username needs a password: set the row's secret_ref")
+	}
+	if required, _ := sp.Config["require_tls"].(bool); !required {
+		return nil, errors.New("signing in needs config.require_tls, so the password cannot go in clear")
+	}
+	addr, _ := sp.Config["addr"].(string)
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("config.addr %q is not host:port", addr)
+	}
+	return smtp.PlainAuth("", username, sp.Secret, host), nil
 }
 
 // surfaces builds the REST and gRPC servers and binds their listeners.

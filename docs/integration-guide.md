@@ -100,6 +100,15 @@ Run every channel through `ChannelContract` before registering it, and against t
 In service mode, a channel is a `channel_providers` row: provider, priority, non-secret config, and a
 `secret_ref`. Two rows for one channel give you provider failover.
 
+| Provider | `config` | `secret_ref` points at |
+|---|---|---|
+| `smtp` | `addr` (host:port), `from`, `require_tls`, and `username` for a relay that needs a sign-in | the password; with a `username` only, and only with `require_tls` |
+| `resend` | `from`, `base_url` (optional) | the API key |
+| `webhook` | none | the signing secret |
+
+An `smtp` row that names half a sign-in, or signs in without `require_tls`, is not built, and the operator route
+for providers says why.
+
 ## 4. Implement the template seam — and send data, not copy
 
 Producers send `Data`; templates own the words:
