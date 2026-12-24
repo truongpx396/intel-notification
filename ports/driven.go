@@ -272,6 +272,26 @@ type PreferenceStore interface {
 	SetTenants(ctx context.Context, realm domain.Realm, ps []domain.TenantPreference) error
 }
 
+// OperatorStore is what an operator reads (T044b, D70). Every method is bounded to one realm, by its
+// argument or by the identity's: the queue, the history and the dead letters are tables only workers
+// read, with no row-level security, so the realm is in every statement's predicate. A recipient's inbox
+// rows are read under that recipient's own scope (D17). A cursor this store did not issue is
+// domain.ErrInvalidCursor. Nothing here writes.
+type OperatorStore interface {
+	// DeadLetters lists realm's dead letters, newest first. It returns no payload and no address.
+	DeadLetters(ctx context.Context, realm domain.Realm, f domain.DeadLetterFilter) (domain.DeadLetterPage, error)
+	// DeadLetterCounts counts the dead letters nobody replayed, by reason and channel, of one tenant or,
+	// for the zero Tenant, of them all.
+	DeadLetterCounts(ctx context.Context, realm domain.Realm, t domain.Tenant) ([]domain.DeadLetterCount, error)
+	// Deliveries lists realm's finished deliveries, the latest first.
+	Deliveries(ctx context.Context, realm domain.Realm, f domain.DeliveryFilter) (domain.DeliveryPage, error)
+	// RecipientHistory lists what one recipient was sent, newest first, with where each delivery of each
+	// notification stands, all from one snapshot.
+	RecipientHistory(ctx context.Context, id domain.Identity, q domain.HistoryQuery) (domain.RecipientHistory, error)
+	// TenantPreferences returns what was set for a tenant, sorted by topic then channel.
+	TenantPreferences(ctx context.Context, realm domain.Realm, t domain.Tenant) ([]domain.TenantPreference, error)
+}
+
 // TopicRegistry holds topic defaults: in code in library mode, in
 // notification_topics in service mode. It is realm-aware because one service
 // serves several realms (NR-017).

@@ -259,6 +259,7 @@ type fixture struct {
 	admin    *adminFake
 	catalog  *notifytest.ScriptedCatalog
 	hook     *webhookFake
+	reads    *readsFake
 	errs     []error
 	mu       sync.Mutex
 	identify func(*http.Request) (domain.Identity, error)
@@ -270,7 +271,7 @@ var tokens = map[string]domain.Identity{"alice": alice, "bob": bob}
 
 func newFixture(t *testing.T, opts ...httpapi.Option) *fixture {
 	t.Helper()
-	f := &fixture{inbox: &inboxFake{}, notifier: &notifytest.ScriptedNotifier{}, admin: &adminFake{}, catalog: &notifytest.ScriptedCatalog{}, hook: &webhookFake{}}
+	f := &fixture{inbox: &inboxFake{}, notifier: &notifytest.ScriptedNotifier{}, admin: &adminFake{}, catalog: &notifytest.ScriptedCatalog{}, hook: &webhookFake{}, reads: &readsFake{}}
 	f.identify = func(r *http.Request) (domain.Identity, error) {
 		id, ok := tokens[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")]
 		if !ok {
@@ -284,7 +285,7 @@ func newFixture(t *testing.T, opts ...httpapi.Option) *fixture {
 		f.mu.Unlock()
 	})}, opts...)
 	h, err := httpapi.New(httpapi.Deps{
-		Inbox: f.inbox, Notifier: f.notifier, Admin: f.admin, Catalog: f.catalog, Stream: notifytest.NewStream(notifytest.NewProbe()),
+		Inbox: f.inbox, Notifier: f.notifier, Admin: f.admin, Catalog: f.catalog, Reads: f.reads, Stream: notifytest.NewStream(notifytest.NewProbe()),
 		Identify: func(r *http.Request) (domain.Identity, error) { return f.identify(r) },
 		// An operator credential is its own: a recipient's token is not one.
 		Operator: func(r *http.Request) (domain.Realm, error) {
@@ -872,6 +873,11 @@ func TestOperatorRoutesAreClosedToEveryoneButAnOperator(t *testing.T) {
 		{"POST", "/admin/erasure", `{"tenant":{"kind":"workspace","id":"w1"},"recipient":{"kind":"user","id":"u1"}}`},
 		{"PUT", "/admin/tenants/workspace/w1/preferences", `[]`},
 		{"PUT", "/admin/recipients/addresses", `{"tenant":{"kind":"workspace","id":"w1"},"recipient":{"kind":"user","id":"u1"},"channel":"email","addresses":[]}`},
+		{"GET", "/admin/notifications/dead-letters", ""},
+		{"GET", "/admin/notifications/deliveries", ""},
+		{"GET", "/admin/tenants/workspace/w1/preferences", ""},
+		{"GET", "/admin/recipients/notifications?tenant_kind=workspace&tenant_id=w1&recipient_kind=user&recipient_id=u1", ""},
+		{"GET", "/admin/catalog", ""},
 	}
 	for _, rt := range routes {
 		for _, token := range []string{"", "alice", "operator"} { // "alice" is a recipient's token
@@ -882,7 +888,7 @@ func TestOperatorRoutesAreClosedToEveryoneButAnOperator(t *testing.T) {
 				if rec.Code != http.StatusUnauthorized || rec.Body.Len() != 0 {
 					t.Errorf("status %d body %q, want 401 and empty", rec.Code, rec.Body.String())
 				}
-				if len(f.notifier.Broadcasted())+len(f.admin.Calls())+len(f.catalog.Calls()) != 0 {
+				if len(f.notifier.Broadcasted())+len(f.admin.Calls())+len(f.catalog.Calls())+len(f.reads.Calls()) != 0 {
 					t.Error("something was called without an operator credential")
 				}
 			})

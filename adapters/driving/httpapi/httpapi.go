@@ -62,6 +62,9 @@ type Deps struct {
 	// Catalog serves PUT /admin/recipients/addresses, the REST twin of Catalog.PutAddresses. Required with
 	// Operator to serve it; nil: it is not.
 	Catalog ports.Catalog
+	// Reads serves the operator's reads: the dead letters, the delivery history, a recipient's history, a
+	// tenant's defaults and the realm's catalog. Nil, or no Operator: none is served.
+	Reads ports.OperatorReads
 	// Stream serves /notifications/stream; nil: it is not served.
 	Stream   ports.StreamSubscriber
 	Identify IdentityFunc
