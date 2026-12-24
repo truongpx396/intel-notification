@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -398,7 +399,7 @@ func (s *Service) unsubscribe(ctx context.Context, resolver ports.SecretResolver
 
 // providerFactories is what each provider name in channel_providers builds. A new provider is a factory
 // here and a row there, and nothing in fan-out, persistence or preferences knows its name (NR-016).
-func providerFactories(links email.UnsubscribeLinks) map[string]providers.Factory {
+func providerFactories(links email.UnsubscribeLinks, extra ...email.SMTPOption) map[string]providers.Factory {
 	needLinks := func() error {
 		if links == nil {
 			return errors.New("no unsubscribe link can be made: set NOTIFY_UNSUBSCRIBE_KEYS and NOTIFY_PUBLIC_URL")
@@ -412,7 +413,7 @@ func providerFactories(links email.UnsubscribeLinks) map[string]providers.Factor
 			if err := needLinks(); err != nil {
 				return nil, err
 			}
-			opts := []email.SMTPOption{}
+			opts := slices.Clone(extra)
 			if flag(sp.Config, "require_tls") {
 				opts = append(opts, email.WithSMTPRequireTLS())
 			}
