@@ -92,6 +92,9 @@ func (q *QuotaCounter) Peek(_ context.Context, k domain.QuotaKey) (bool, time.Ti
 	return b.remaining <= 0, b.resetAt, nil
 }
 
+// Refund implements ports.QuotaCounter.
+func (q *QuotaCounter) Refund(context.Context, domain.QuotaKey, time.Time) error { return nil }
+
 // Take implements ports.QuotaCounter. It consumes one unit if any is left.
 func (q *QuotaCounter) Take(_ context.Context, k domain.QuotaKey) (bool, time.Time, error) {
 	q.mu.Lock()

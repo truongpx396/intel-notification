@@ -349,6 +349,11 @@ type QuotaCounter interface {
 	Peek(ctx context.Context, k domain.QuotaKey) (exhausted bool, resetAt time.Time, err error)
 	// Take consumes one unit of the budget if any is left.
 	Take(ctx context.Context, k domain.QuotaKey) (allowed bool, resetAt time.Time, err error)
+	// Refund gives back one unit an allowed Take counted, for an attempt that sent
+	// nothing (D63). resetAt is what that Take returned: it names the window the unit
+	// came from, so a window that has since ended is not credited. A zero resetAt is a
+	// Take that counted nothing, and Refund does nothing.
+	Refund(ctx context.Context, k domain.QuotaKey, resetAt time.Time) error
 }
 
 // QuotaPolicies reads what a (realm, tenant, channel) budget says to do when it

@@ -132,6 +132,10 @@ func (w redisWorld) Take(ctx context.Context, k domain.QuotaKey) (bool, time.Tim
 	return w.q.Take(ctx, k)
 }
 
+func (w redisWorld) Refund(ctx context.Context, k domain.QuotaKey, resetAt time.Time) error {
+	return w.q.Refund(ctx, k, resetAt)
+}
+
 // The Redis counter runs the same table as the in-memory fake, so what the fake decides
 // where the port is silent is decided for both (T036).
 func TestQuotaRunsTheContract(t *testing.T) {
@@ -201,6 +205,58 @@ func TestTheDailyBudgetBindsAndResetsAtMidnight(t *testing.T) {
 	if allowed, _ := fx.take(t, w1Email); !allowed {
 		t.Fatal("the first Take of the next day was refused")
 	}
+}
+
+// A refund goes back to the windows the unit came from: the day's ceiling is given its unit back with the
+// hour's, and a refund that arrives after the hour has turned credits the day and not the new hour.
+func TestARefundReturnsTheUnitToItsOwnWindows(t *testing.T) {
+	t.Parallel()
+	t.Run("the day's unit comes back with the hour's", func(t *testing.T) {
+		t.Parallel()
+		fx := newQuotaFx(t)
+		fx.src.set(w1Email, domain.QuotaLimits{PerHour: 10, PerDay: 1})
+		_, resetAt := fx.take(t, w1Email)
+		if allowed, _ := fx.take(t, w1Email); allowed {
+			t.Fatal("a second Take was allowed with one unit a day")
+		}
+		if err := fx.q.Refund(t.Context(), w1Email, resetAt); err != nil {
+			t.Fatal(err)
+		}
+		if allowed, _ := fx.take(t, w1Email); !allowed {
+			t.Fatal("the day's unit was not given back")
+		}
+	})
+
+	t.Run("a refund after the hour turned does not credit the new hour", func(t *testing.T) {
+		t.Parallel()
+		fx := newQuotaFx(t)
+		fx.src.set(w1Email, domain.QuotaLimits{PerHour: 1, PerDay: 100})
+		_, resetAt := fx.take(t, w1Email)
+		fx.clock.Set(hour1)
+		if allowed, _ := fx.take(t, w1Email); !allowed {
+			t.Fatal("the new hour's unit was refused")
+		}
+		if err := fx.q.Refund(t.Context(), w1Email, resetAt); err != nil {
+			t.Fatal(err)
+		}
+		if allowed, _ := fx.take(t, w1Email); allowed {
+			t.Fatal("a refund of the old hour's take gave the new hour a unit")
+		}
+	})
+
+	t.Run("a refund after the hour turned credits the day", func(t *testing.T) {
+		t.Parallel()
+		fx := newQuotaFx(t)
+		fx.src.set(w1Email, domain.QuotaLimits{PerHour: 100, PerDay: 1})
+		_, resetAt := fx.take(t, w1Email)
+		fx.clock.Set(hour1)
+		if err := fx.q.Refund(t.Context(), w1Email, resetAt); err != nil {
+			t.Fatal(err)
+		}
+		if allowed, _ := fx.take(t, w1Email); !allowed {
+			t.Fatal("the day's unit was not given back")
+		}
+	})
 }
 
 // A refused take counts nowhere: not in the hour, and not in the day. A refusal that

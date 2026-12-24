@@ -601,6 +601,8 @@ func (failingQuota) Take(context.Context, domain.QuotaKey) (bool, time.Time, err
 	return false, time.Time{}, errPort
 }
 
+func (failingQuota) Refund(context.Context, domain.QuotaKey, time.Time) error { return errPort }
+
 type failingPolicy struct{}
 
 func (failingPolicy) Policy(context.Context, domain.QuotaKey) (domain.QuotaPolicy, error) {

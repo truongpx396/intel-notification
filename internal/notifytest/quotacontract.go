@@ -152,6 +152,74 @@ func QuotaContract(t *testing.T, newWorld QuotaWorldFactory) {
 		}
 	})
 
+	t.Run("a refunded unit can be taken again", func(t *testing.T) {
+		t.Parallel()
+		w := newWorld(t)
+		k := key("w1", "email")
+		reset := w.Grant(k, 1)
+		_, got, err := w.Take(t.Context(), k)
+		if err != nil {
+			t.Fatalf("Take: %v", err)
+		}
+		if err := w.Refund(t.Context(), k, got); err != nil {
+			t.Fatalf("Refund: %v", err)
+		}
+		if exhausted, _, err := w.Peek(t.Context(), k); exhausted || err != nil {
+			t.Fatalf("Peek after the refund = %v, %v, want the unit back before %v", exhausted, err, reset)
+		}
+		if allowed, _, err := w.Take(t.Context(), k); !allowed || err != nil {
+			t.Fatalf("Take after the refund = %v, %v, want allowed", allowed, err)
+		}
+	})
+
+	t.Run("a refund never gives more than the ceiling", func(t *testing.T) {
+		t.Parallel()
+		w := newWorld(t)
+		k := key("w1", "email")
+		reset := w.Grant(k, 1)
+		for range 3 {
+			if err := w.Refund(t.Context(), k, reset); err != nil {
+				t.Fatalf("Refund with nothing taken: %v", err)
+			}
+		}
+		if allowed, _, _ := w.Take(t.Context(), k); !allowed {
+			t.Fatal("the only unit was refused")
+		}
+		if allowed, _, _ := w.Take(t.Context(), k); allowed {
+			t.Fatal("a second unit was allowed: refunding nothing raised the budget")
+		}
+	})
+
+	t.Run("a refund of a take that counted nothing changes nothing", func(t *testing.T) {
+		t.Parallel()
+		w := newWorld(t)
+		k := key("w1", "email")
+		w.Grant(k, 1)
+		w.Take(t.Context(), k) //nolint:errcheck // spends the budget
+		if err := w.Refund(t.Context(), k, time.Time{}); err != nil {
+			t.Fatalf("Refund: %v", err)
+		}
+		if exhausted, _, _ := w.Peek(t.Context(), k); !exhausted {
+			t.Fatal("a refund with no window gave a unit back")
+		}
+	})
+
+	t.Run("a refund is one budget's", func(t *testing.T) {
+		t.Parallel()
+		w := newWorld(t)
+		spent, other := key("w1", "email"), key("w2", "email")
+		reset := w.Grant(spent, 1)
+		w.Grant(other, 1)
+		w.Take(t.Context(), spent) //nolint:errcheck // spends the budget
+		w.Take(t.Context(), other) //nolint:errcheck // spends the budget
+		if err := w.Refund(t.Context(), other, reset); err != nil {
+			t.Fatalf("Refund: %v", err)
+		}
+		if exhausted, _, _ := w.Peek(t.Context(), spent); !exhausted {
+			t.Fatal("a refund on another tenant's budget gave this one a unit back")
+		}
+	})
+
 	t.Run("concurrent takers never take more than was given", func(t *testing.T) {
 		t.Parallel()
 		w := newWorld(t)

@@ -40,6 +40,7 @@ type loopQueue struct {
 	finishErr  error // what every Finish answers
 	finished   []domain.Finish
 	retried    []string // each retry's last error
+	deferred   []string // each deferral's reason
 }
 
 type loopCall struct {
@@ -85,6 +86,17 @@ func (q *loopQueue) Retry(_ context.Context, _ domain.Claim, _ time.Time, lastEr
 	defer q.mu.Unlock()
 	q.retried = append(q.retried, lastError)
 	return true, nil
+}
+
+func (q *loopQueue) Defer(_ context.Context, _ domain.Claim, _ time.Time, reason string) (bool, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.deferred = append(q.deferred, reason)
+	return true, nil
+}
+
+func (q *loopQueue) DeferTenantChannel(context.Context, domain.Realm, domain.Tenant, domain.ChannelKind, time.Time) (int, error) {
+	return 0, nil
 }
 
 // passTimes is the instant each pass began: the time of its first claim. A pass

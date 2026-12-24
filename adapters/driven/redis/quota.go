@@ -201,6 +201,9 @@ func (q *Quota) Take(ctx context.Context, k domain.QuotaKey) (bool, time.Time, e
 	return false, resetAt, nil
 }
 
+// Refund implements ports.QuotaCounter.
+func (q *Quota) Refund(context.Context, domain.QuotaKey, time.Time) error { return nil }
+
 // ttlSeconds is how long a window's counter lives for, from now: the rest of the window
 // and the grace, in whole seconds.
 func ttlSeconds(w domain.QuotaWindow, now time.Time) int64 {

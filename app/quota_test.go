@@ -28,6 +28,8 @@ func (c *scriptedCounter) Peek(context.Context, domain.QuotaKey) (bool, time.Tim
 	return c.exhausted, c.resetAt, c.err
 }
 
+func (c *scriptedCounter) Refund(context.Context, domain.QuotaKey, time.Time) error { return c.err }
+
 func (c *scriptedCounter) Take(context.Context, domain.QuotaKey) (bool, time.Time, error) {
 	c.takes++
 	return c.allowed, c.resetAt, c.err
