@@ -60,6 +60,8 @@ var table = map[string]series{
 		"How long one claim of the queue took.", nil},
 	domain.MetricQueueDepth: {gauge, "notify_queue_depth",
 		"Deliveries waiting in the queue, set by the replica that runs the preflight.", []string{domain.LabelShard}},
+	domain.MetricDependencyUp: {gauge, "notify_dependency_up",
+		"1 while a dependency the service can serve without answers its readiness probe, 0 while it does not.", []string{domain.LabelDependency}},
 	domain.MetricHTTPRequests: {counter, "notify_http_requests_total",
 		"REST requests answered.", []string{domain.LabelRoute, domain.LabelMethod, domain.LabelCode}},
 	domain.MetricHTTPDuration: {histogram, "notify_http_request_duration_seconds",

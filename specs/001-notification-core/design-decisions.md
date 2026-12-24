@@ -16,7 +16,7 @@ Four kinds of entry carry a tag:
 - **measured** comes from running the system rather than reading it: D38, and the amendments marked on
   D19 and D20. Each states what was run and what was not.
 - **built** comes from implementing a stage and finding the specification silent where the code had to
-  choose: D39–D61. Each names the test that holds the choice, so a later reader can tell what was
+  choose: D39–D62. Each names the test that holds the choice, so a later reader can tell what was
   decided from what merely happened.
 
 Every entry that claims a property names the test that asserts it: a schema test (`TEST n` in
@@ -1769,6 +1769,27 @@ Held by `TestApplyBringsAnEmptyDatabaseToTheSchemaOnce`, `TestAnAppliedMigration
 `TestTwoRunnersApplyEachMigrationOnce`, `TestAFailedMigrationLeavesNothingBehind`,
 `TestASchemaWithNoRecordIsNotAppliedOver`, `TestTheServiceRefusesASchemaThatIsNotItsOwn` and
 `TestTheMigrateCommandBuildsTheSchema`.
+
+## D62 — Readiness asks only for what nothing works without · *built*
+
+**Decision.** `/readyz` is `503` when PostgreSQL does not answer or this month's partitions are missing, and only
+then. Redis is checked too, but its failure leaves the answer `200` and names it: `{"status":"ok",
+"degraded":["redis"]}`. It is reported once when it goes down and measured as `notify.dependency.up`. A
+dependency that only degrades is given half a second, and the probe does not wait for a client that ignores its
+deadline. Starting a replica still requires Redis to answer, so a wrong address fails loudly.
+
+**Alternative.** Every dependency fails readiness, which is what the surface did.
+
+**What goes wrong without it.** The fast paths exist to make losing Redis cost speed and not correctness
+(constitution VII): the pre-check misses, quotas fail open, the live stream answers `503` on its own and counts are
+read from the store. With Redis in readiness, one Redis blip makes every replica unready at once, the load balancer
+drops all traffic, and `Notify` and inbox reads that would have worked fail.
+
+**What it costs.** An operator who watches readiness alone does not see Redis down; the alarm is on the gauge. A
+replica serves live streams that cannot subscribe, and they are refused until Redis is back.
+
+Held by `TestReadyzStaysReadyWithoutADependencyItCanServeWithout`,
+`TestReadyzDoesNotWaitForACheckThatIgnoresItsDeadline` and `TestTheServiceStaysReadyWithoutRedis`.
 
 ## Open decisions
 

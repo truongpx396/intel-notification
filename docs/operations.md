@@ -89,6 +89,7 @@ own that needs no credential and belongs on an internal network. A library host 
 | `notify_deliveries_total` | `channel`, `outcome` (a terminal outcome, or `retry`) | dispatcher |
 | `notify_dispatch_claim_duration_seconds` | | dispatcher |
 | `notify_queue_depth` | `shard` | the replica that holds the `preflight` lease, once a minute |
+| `notify_dependency_up` | `dependency` | each `/readyz` probe: `0` while Redis does not answer |
 | `notify_partition_missing_total` | `table`, `month` | the replica that holds the `partition_provision` lease |
 | `notify_partition_unscoped_total` | `partition` | the same. Alarm on any value above zero |
 | `notify_db_oldest_xmin_age_seconds`, `notify_db_checkpoints_requested` | | the replica that holds the `preflight` lease |
@@ -125,6 +126,7 @@ Reflection is off.
 |---|---|---|
 | `notify.outbox.depth` | rising for > 5 min | Deliveries are not draining. A channel is failing or workers are down |
 | `notify.outbox.oldest_age` | > 10 × `BackoffBase` | Something is stuck rather than slow — depth alone can look flat while one tenant or channel starves |
+| `notify.dependency.up` | `0` for > 1 min | Redis is unreachable. The replica stays in service ([D62](../specs/001-notification-core/design-decisions.md#d62)): live streams are refused, quotas fail open and the pre-check misses |
 | `notify.dlq.dead.count` | any increase | A genuine failure: someone was not told something. Labelled `channel` and `reason` (`max_attempts` or `rejected`). Suppressed and no-address outcomes never land here, and a dead letter that a stale worker's write failed to record is not counted |
 | `notify.lease.lost` | sustained non-zero | Workers are losing claims mid-send: a channel ignores its context, or workers are stalling (a send is bounded short of `ClaimLease`, [D59](../specs/001-notification-core/design-decisions.md#d59)). Labelled `channel`. Each loss may mean a duplicate on a `DedupNone` channel |
 | `notify.digest.overdue` | any window past `flush_at` + one interval | The flush job is not running; members are held, not delivered |

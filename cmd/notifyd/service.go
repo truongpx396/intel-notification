@@ -477,7 +477,10 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, channels ports
 		Identify: recipients.Identify,
 		Ready: []httpapi.Check{
 			{Name: "postgres", Run: s.pool.Ping},
-			{Name: "redis", Run: func(ctx context.Context) error { return s.rdb.Ping(ctx).Err() }},
+			// Without Redis the pre-check misses, quotas fail open and the live stream answers 503 on its
+			// own; nothing is lost or sent twice. Out of the load balancer, every Notify and every inbox
+			// read would fail with it (D62).
+			{Name: "redis", Degrades: true, Run: func(ctx context.Context) error { return s.rdb.Ping(ctx).Err() }},
 			httpapi.PartitionsCheck(pg.Maintenance, clock),
 		},
 	}

@@ -80,7 +80,7 @@ token's, and a body that names one is refused.
 | Method | Path | Purpose | Notes |
 |---|---|---|---|
 | GET | `/healthz` | Liveness | `200` while the process serves requests. No dependencies checked, so an orchestrator never restarts a healthy process because the database blinked |
-| GET | `/readyz` | Readiness | `200` when PostgreSQL answers and the current month's partitions exist; `503` otherwise, with the failing check named. The e2e suite and deploy tooling wait on this |
+| GET | `/readyz` | Readiness | `200` when PostgreSQL answers and the current month's partitions exist; `503` otherwise, with the failing check named. Redis down does not fail it: the answer is `200` with `"degraded":["redis"]`, because nothing is lost or sent twice without it and leaving the load balancer would lose everything ([D62](../design-decisions.md#d62)). The e2e suite and deploy tooling wait on this |
 
 ## Provider callbacks
 

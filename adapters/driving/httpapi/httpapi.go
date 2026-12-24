@@ -22,6 +22,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/truongpx396/intel-notification/adapters/driving/auth"
@@ -44,7 +45,9 @@ type OperatorFunc func(*http.Request) (domain.Realm, error)
 type Check struct {
 	Name string
 	Run  func(context.Context) error
-	// Degrades is a stub.
+	// Degrades says the surface serves without what the check asks about, so its failure is reported and
+	// named in /readyz's answer and never takes the replica out of service (constitution VII: a fast path
+	// never holds correctness). It is given half a second.
 	Degrades bool
 }
 
@@ -120,6 +123,9 @@ type server struct {
 	metrics   ports.Metrics   // nil: nothing is counted
 	streams   <-chan struct{} // closed when live streams are to end; nil: never
 	limits    streamLimits
+
+	depsMu sync.Mutex
+	down   map[string]bool // dependencies that only degrade, and whether they failed their last probe
 }
 
 const (

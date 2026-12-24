@@ -1445,3 +1445,36 @@ func TestReadyzStaysReadyWithoutADependencyItCanServeWithout(t *testing.T) {
 		t.Errorf("/readyz with postgres down = %d %s, want 503 naming it", code, body)
 	}
 }
+
+// A client may not heed the deadline it is given (go-redis does not, unless asked to): the probe answers
+// all the same, or the orchestrator times it out and the replica leaves the load balancer after all.
+func TestReadyzDoesNotWaitForACheckThatIgnoresItsDeadline(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	h, err := httpapi.New(httpapi.Deps{
+		Inbox:    &inboxFake{},
+		Identify: func(*http.Request) (domain.Identity, error) { return domain.Identity{}, errors.New("no") },
+		Ready: []httpapi.Check{{Name: "redis", Degrades: true, Run: func(context.Context) error {
+			<-release
+			return nil
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	answered := make(chan string, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", "/readyz", nil))
+		answered <- fmt.Sprintf("%d %s", rec.Code, rec.Body.String())
+	}()
+	select {
+	case got := <-answered:
+		if !strings.HasPrefix(got, "200") || !strings.Contains(got, `"degraded":["redis"]`) {
+			t.Errorf("/readyz with a check that hangs = %s, want 200 naming it degraded", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the probe waited for a check that ignores its deadline")
+	}
+}
