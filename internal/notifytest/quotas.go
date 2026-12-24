@@ -10,8 +10,8 @@ import (
 )
 
 type budget struct {
-	remaining int
-	resetAt   time.Time
+	given, remaining int
+	resetAt          time.Time
 }
 
 // QuotaCounter is an in-memory ports.QuotaCounter. A key with no budget is
@@ -44,7 +44,7 @@ func NewQuotaCounter() *QuotaCounter {
 func (q *QuotaCounter) SetBudget(k domain.QuotaKey, n int, resetAt time.Time) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.budgets[k] = &budget{remaining: n, resetAt: resetAt}
+	q.budgets[k] = &budget{given: n, remaining: n, resetAt: resetAt}
 }
 
 // SetPolicy gives k the policy to follow when its budget is spent, replacing any
@@ -74,7 +74,7 @@ func (q *QuotaCounter) Lose() {
 	clear(q.budgets)
 }
 
-// Taken is how many units have been taken from k.
+// Taken is how many units are spent from k: taken and not given back.
 func (q *QuotaCounter) Taken(k domain.QuotaKey) int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -92,8 +92,20 @@ func (q *QuotaCounter) Peek(_ context.Context, k domain.QuotaKey) (bool, time.Ti
 	return b.remaining <= 0, b.resetAt, nil
 }
 
-// Refund implements ports.QuotaCounter.
-func (q *QuotaCounter) Refund(context.Context, domain.QuotaKey, time.Time) error { return nil }
+// Refund implements ports.QuotaCounter. It gives a unit back to the window the take
+// reported, and to nothing once the budget has been set again, as a counter whose
+// window has ended does.
+func (q *QuotaCounter) Refund(_ context.Context, k domain.QuotaKey, resetAt time.Time) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	b, ok := q.budgets[k]
+	if !ok || resetAt.IsZero() || !b.resetAt.Equal(resetAt) || b.remaining >= b.given || q.taken[k] == 0 {
+		return nil
+	}
+	b.remaining++
+	q.taken[k]--
+	return nil
+}
 
 // Take implements ports.QuotaCounter. It consumes one unit if any is left.
 func (q *QuotaCounter) Take(_ context.Context, k domain.QuotaKey) (bool, time.Time, error) {

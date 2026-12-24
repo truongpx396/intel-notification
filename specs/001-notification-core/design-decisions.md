@@ -16,7 +16,7 @@ Four kinds of entry carry a tag:
 - **measured** comes from running the system rather than reading it: D38, and the amendments marked on
   D19 and D20. Each states what was run and what was not.
 - **built** comes from implementing a stage and finding the specification silent where the code had to
-  choose: D39–D62. Each names the test that holds the choice, so a later reader can tell what was
+  choose: D39–D63. Each names the test that holds the choice, so a later reader can tell what was
   decided from what merely happened.
 
 Every entry that claims a property names the test that asserts it: a schema test (`TEST n` in
@@ -1794,6 +1794,30 @@ replica serves live streams that cannot subscribe, and they are refused until Re
 
 Held by `TestReadyzStaysReadyWithoutADependencyItCanServeWithout`,
 `TestReadyzDoesNotWaitForACheckThatIgnoresItsDeadline` and `TestTheServiceStaysReadyWithoutRedis`.
+
+## D63 — A unit of quota is spent by a send the provider answers, not by an attempt · *review*
+
+**Decision.** The dispatcher still takes the unit at step 5, before rendering, so that a spent budget defers before any
+work is done. It gives the unit back with `QuotaCounter.Refund` unless the send ends on the provider's answer:
+`delivered`, `suppressed` or `rejected`. A render failure, a channel that asks for a retry, a transport error, a panic,
+a spent send budget and a message with nothing to say all refund. `Take` reports the end of the window it counted in and
+`Refund` takes that back, so a unit taken at 12:59 and refunded at 13:00 goes to the 12:00 hour and to the day, never to
+the new hour. A refund that fails is reported and not retried.
+
+**Alternative.** Take just before `Deliver`, after rendering; or keep every unit and say that attempts are charged.
+
+**What goes wrong without it.** Every retry spends a unit. A provider that answers `Retry` for an hour drains a tenant's
+budget with deliveries it never sent: with 10,000 an hour and 500 waiting, twenty rounds of retries spend all of it, and
+when the provider returns, everything is deferred to the next window. Taking later alone would not help, since the
+transport error and the channel's own retry happen after the take.
+
+**What it costs.** A second Redis call for each attempt that fails. A worker killed between the take and the record keeps
+its unit until the window ends, so the count errs toward sending less. A send the provider accepted whose answer was lost
+is refunded and charged once when it is confirmed, so the count can be one short of what the provider saw.
+
+Held by `TestAUnitIsSpentOnlyByASendTheProviderAnswersForGood`, `TestRetriesLeaveTheBudgetUnchanged`,
+`TestARefundThatFailsIsReportedAndDoesNotHoldTheDelivery`, `QuotaContract` (on the fake and on Redis) and
+`TestARefundReturnsTheUnitToItsOwnWindows`.
 
 ## Open decisions
 

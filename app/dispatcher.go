@@ -397,6 +397,18 @@ func (d *Dispatcher) handle(ctx context.Context, topics *topicCache, c domain.Cl
 		return d.exhausted(ctx, topics, c, key, resetAt)
 	}
 
+	// The unit just taken is the provider's answer's (D63): it stays spent when the send ends
+	// on one, and goes back when this attempt sends nothing or is to be made again. A take
+	// that failed counted nothing.
+	answered := false
+	if qerr == nil {
+		defer func() {
+			if !answered {
+				d.refund(ctx, key, resetAt)
+			}
+		}()
+	}
+
 	// 6. Render, in the address's locale.
 	d.reach(ctx, domain.StepRender)
 	def, known, err := topics.lookup(ctx, e.Identity.Realm, e.Topic)
@@ -444,6 +456,7 @@ func (d *Dispatcher) handle(ctx context.Context, topics *topicCache, c domain.Cl
 		return d.fail(ctx, c, 0, "the claim's send budget was spent before it could be sent")
 	}
 	res, derr := guarded(d, "channel "+string(e.Channel), func() (domain.DeliveryResult, error) { return ch.Deliver(ctx, delivery) })
+	answered = derr == nil && (res.Outcome == domain.Delivered || res.Outcome == domain.Suppressed || res.Outcome == domain.Rejected)
 
 	// 8. Record.
 	d.reach(ctx, domain.StepRecord)
@@ -554,6 +567,17 @@ func (d *Dispatcher) exhausted(ctx context.Context, topics *topicCache, c domain
 		return fmt.Errorf("defer the backlog of %s on %s: %w", e.Identity.Tenant.ID, e.Channel, err)
 	}
 	return nil
+}
+
+// refund gives a unit of budget back. A counter that cannot take it leaves the tenant one
+// short until the window ends, which is reported and no more: quota may be wrong by that
+// much (D5), and the delivery's outcome does not wait for it.
+func (d *Dispatcher) refund(ctx context.Context, key domain.QuotaKey, resetAt time.Time) {
+	rctx, cancel := d.recordCtx(ctx)
+	defer cancel()
+	if err := d.quota.refund(rctx, key, resetAt); err != nil {
+		d.report(fmt.Errorf("refund the quota of %s on %s: %w", key.Tenant.ID, key.Channel, err))
+	}
 }
 
 // record is step 8: what a channel's answer means for the delivery.

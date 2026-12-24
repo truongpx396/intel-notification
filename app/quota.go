@@ -19,8 +19,8 @@ import (
 //   - A policy decides whether a spent budget discards, and discarding is never the default:
 //     a policy that cannot be read, or that nothing configures, defers.
 //   - A peek consumes nothing and a take consumes once. The planner only peeks, so accepting a
-//     notification spends nothing, and a delivery that is deferred or retried is not charged
-//     for the attempts that sent nothing.
+//     notification spends nothing. The dispatcher gives back the unit of an attempt that sent
+//     nothing, so a delivery that is deferred or retried is not charged for it (D63).
 type quotaGate struct {
 	counter  ports.QuotaCounter
 	policies ports.QuotaPolicies // nil: a spent budget always defers
@@ -47,6 +47,11 @@ func (g quotaGate) take(ctx context.Context, k domain.QuotaKey) (allowed bool, r
 		return true, time.Time{}, err
 	}
 	return allowed, resetAt, nil
+}
+
+// refund gives back the unit a take counted. resetAt is what the take returned.
+func (g quotaGate) refund(ctx context.Context, k domain.QuotaKey, resetAt time.Time) error {
+	return g.counter.Refund(ctx, k, resetAt)
 }
 
 // drops reports whether k's spent budget discards a notification of priority pr on topic

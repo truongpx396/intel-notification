@@ -57,7 +57,7 @@ PRODUCERS — thin: build a Notification, call Notify (or NotifyTx inside their 
 │  Store.Claim(shard) — SKIP LOCKED + lease + fencing token                      │
 │  expired? canceled? → finish                                                   │
 │  AddressBook.Resolve → SuppressionStore filter → Store.BindAddresses (1 or N)  │
-│  QuotaCounter.Take → exhausted: defer row + move tenant backlog                │
+│  QuotaCounter.Take → exhausted: defer row + move tenant backlog (refund: D63) │
 │  TemplateRenderer.Render → Channel.Deliver(Delivery{IdemKey per address})      │
 │  Queue.Retry | Defer | Finish(domain.NewFinish(outcome)) — each one fenced     │
 │      → notification_deliveries (+ dead_letters, + next fallback channel)       │
@@ -785,6 +785,10 @@ type SuppressionStore interface {
 type QuotaCounter interface {
 	Peek(ctx context.Context, k QuotaKey) (exhausted bool, resetAt time.Time, err error)
 	Take(ctx context.Context, k QuotaKey) (allowed bool, resetAt time.Time, err error)
+	// Refund gives back one unit an allowed Take counted, for an attempt that sent nothing
+	// (D63). resetAt is what that Take returned: a window that has ended is not credited.
+	// A zero resetAt is a Take that counted nothing.
+	Refund(ctx context.Context, k QuotaKey, resetAt time.Time) error
 }
 
 // QuotaPolicies reads what a budget says to do when it is spent: channel_quotas.on_exhausted,
@@ -918,7 +922,9 @@ The algorithm every `Dispatcher` implements. Each numbered step names the outcom
    (in-app) and there is nothing to suppress.
 5. **Quota.** `QuotaCounter.Take`. Exhausted → under `drop_non_essential` for a non-essential,
    non-critical topic, `dropped_quota`; otherwise defer this row to the reset and move the tenant's
-   due backlog on this channel with it (D24). Deferral returns the attempt.
+   due backlog on this channel with it (D24). Deferral returns the attempt. The unit is given back
+   (`QuotaCounter.Refund`) unless the send ends on the provider's answer: `Delivered`, `Suppressed` or
+   `Rejected`. A retry, an error, a failed render or a message with nothing to say spends nothing (D63).
 6. **Render** in the address's locale, falling back to the tenant default and `DefaultLocale`.
    `ErrNoTemplate` → the notification's fallback copy; no fallback → `rejected`.
 7. **Deliver** with `Delivery.IdemKey` (D25).
