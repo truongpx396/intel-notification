@@ -65,6 +65,25 @@ func TestACommitOfWorkWakesAListener(t *testing.T) {
 	}
 }
 
+// A page of a broadcast announces its work as a Notify does, at its commit.
+func TestACommittedBroadcastPageWakesAListener(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	notifying := New(e.db.Owner, WithClock(e.clock), WithNotify())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	wake, err := NewListener(e.db.Owner).Listen(ctx)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	e.createBroadcast(selector("launch", "everyone"))
+	job := e.leaseBroadcast()
+	if err := notifying.CommitBroadcastPage(t.Context(), *job, pageOf("launch", "u1", "u2"), "", true); err != nil {
+		t.Fatalf("CommitBroadcastPage: %v", err)
+	}
+	recvWake(t, wake, "the page's wake")
+}
+
 // Signals coalesce: many commits before the listener looks are one wake, because the
 // wake says "look" and carries nothing to count.
 func TestSeveralCommitsAreOneWakeNotABacklog(t *testing.T) {

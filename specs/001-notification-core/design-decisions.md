@@ -16,7 +16,7 @@ Four kinds of entry carry a tag:
 - **measured** comes from running the system rather than reading it: D38, and the amendments marked on
   D19 and D20. Each states what was run and what was not.
 - **built** comes from implementing a stage and finding the specification silent where the code had to
-  choose: D39–D63. Each names the test that holds the choice, so a later reader can tell what was
+  choose: D39–D64. Each names the test that holds the choice, so a later reader can tell what was
   decided from what merely happened.
 
 Every entry that claims a property names the test that asserts it: a schema test (`TEST n` in
@@ -1818,6 +1818,34 @@ is refunded and charged once when it is confirmed, so the count can be one short
 Held by `TestAUnitIsSpentOnlyByASendTheProviderAnswersForGood`, `TestRetriesLeaveTheBudgetUnchanged`,
 `TestARefundThatFailsIsReportedAndDoesNotHoldTheDelivery`, `QuotaContract` (on the fake and on Redis) and
 `TestARefundReturnsTheUnitToItsOwnWindows`.
+
+## D64 — A broadcast page is read and written as one, and broadcasts take turns · *measured*
+
+**Decision.** The expander plans a page together: the topic is looked up once, the recipients' preferences and
+schedules are read with `PreferenceStore.ResolveMany` and `ScheduleMany`, and each channel's budget is peeked and its
+policy read once. `CommitBroadcastPage` sends every guard in one batch and everything else in a second, each statement
+under its own recipient's scope; only digest appends go one at a time. A lease takes the pending broadcast that has
+waited longest for a turn (`last_leased_at`, never leased first, then oldest), and each lease is a turn.
+
+**Alternative.** Read and write one recipient at a time, and lease the oldest broadcast until it is done. One query
+with `= ANY(...)` for the page's preferences was not possible: a recipient's rows are behind a row-level security policy
+that admits one recipient at a time, and it stays that way.
+
+**What goes wrong without it.** A page of 500 recipients was some 4,000 round trips, so an audience of a million took
+hours a worker, and because the oldest broadcast was always leased first, one tenant's large broadcast held back every
+broadcast created after it, from any tenant, until it finished.
+
+**Measured** (`BenchmarkBroadcastPage`, a page of 500 email recipients, PostgreSQL 16 in a container on a laptop):
+545 ms (1,091 µs a recipient) before, 62 ms (125 µs) after. A local database hides most of the gain: with a network
+round trip of a millisecond, the old page costs about four seconds more and the new one a few milliseconds.
+
+**What it costs.** Two more methods on `PreferenceStore`. A broadcast is finished later when others are waiting, since
+it shares the workers with them. A page whose lease lapsed waits behind the others before it is taken again.
+
+Held by `TestAPageReadsEachPortOnceAndNotOncePerRecipient`, `TestAPagePlansEachRecipientAsTheirOwnNotifyWould`,
+`TestAPageThatCannotReadItsPreferencesCommitsNothing`, `PreferenceStoreContract` (the fake and PostgreSQL),
+`TestABroadcastPageCostsAFewRoundTripsWhateverItHolds`, `TestReadingAPagesPreferencesCostsAFewRoundTrips`,
+`TestPendingBroadcastsTakeTurnsAPageAtATime` and `TestABroadcastWhosePageFailedWaitsBehindTheOthers`.
 
 ## Open decisions
 

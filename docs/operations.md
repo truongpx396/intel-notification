@@ -24,10 +24,12 @@ Broadcast expansion is not a `notify_job_leases` job: its lease is on the broadc
 (`notification_broadcasts.lease_token`, `lease_expires_at`) and covers **one page**, which the page's commit releases
 ([D53](../specs/001-notification-core/design-decisions.md#d53)). A worker that dies mid-page leaves that page waiting for
 its lease, two minutes by default (`WithBroadcastLease`), and the broadcast then resumes at the cursor the last commit left,
-not at the start. A broadcast that makes no progress is one whose `cursor` and `fanned` do not move while it is `pending`:
+not at the start. Pending broadcasts take turns: a lease takes the one that has waited longest
+([D64](../specs/001-notification-core/design-decisions.md#d64)), so a large one does not hold back the rest. A broadcast
+that makes no progress is one whose `cursor` and `fanned` do not move while it is `pending`:
 
 ```sql
-SELECT realm, tenant_id, idem_key, cursor, fanned, lease_expires_at, now() - created_at AS age
+SELECT realm, tenant_id, idem_key, cursor, fanned, lease_expires_at, last_leased_at, now() - created_at AS age
   FROM notification_broadcasts WHERE status = 'pending' ORDER BY created_at;
 ```
 

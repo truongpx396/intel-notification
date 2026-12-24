@@ -719,6 +719,34 @@ func TestALargePageIsOneTransaction(t *testing.T) {
 	}
 }
 
+// A page writes all that a Notify writes, each recipient's own: here the digest window a channel
+// is folded into and the record of a channel the quota dropped.
+func TestAPageWritesDigestWindowsAndDroppedChannels(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.createBroadcast(selector("launch", "everyone"))
+	job := e.leaseBroadcast()
+	page := pageOf("launch", "u1", "u2")
+	for i := range page {
+		page[i].Plan.Deliveries = []domain.PlannedDelivery{
+			{Channel: "email", Mode: domain.PlanDigest},
+			{Channel: "sms", Mode: domain.PlanDropped, Reason: "quota"},
+		}
+		page[i].Plan.DigestWindow, page[i].Plan.DigestMax = time.Hour, 10
+	}
+	if err := e.commit(job, page, "", true); err != nil {
+		t.Fatalf("CommitBroadcastPage: %v", err)
+	}
+	for _, who := range []string{"u1", "u2"} {
+		if got := e.count(`SELECT count(*) FROM digest_buffer WHERE recipient_id = $1 AND member_count = 1`, who); got != 1 {
+			t.Errorf("%s: %d digest windows holding one member, want 1", who, got)
+		}
+		if got := e.count(`SELECT count(*) FROM notification_deliveries WHERE recipient_id = $1 AND outcome = 'dropped_quota'`, who); got != 1 {
+			t.Errorf("%s: %d dropped records, want 1", who, got)
+		}
+	}
+}
+
 // The store holds the derivation of a recipient's key, so no caller can get it slightly
 // wrong: a page whose notification is not keyed by the broadcast's member key for its
 // recipient is refused whole. A key derived any other way, from the page's number or its

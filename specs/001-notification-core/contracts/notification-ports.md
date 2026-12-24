@@ -721,6 +721,10 @@ type InboxStore interface {
 type PreferenceStore interface {
 	Resolve(ctx context.Context, id Identity, topic Topic, def TopicDef) ([]ResolvedPreference, error)
 	Schedule(ctx context.Context, id Identity) (DeliverySchedule, error)
+	// ResolveMany and ScheduleMany are Resolve and Schedule for each of ids, in the order
+	// given, read together: a page of a broadcast costs no round trip per recipient (D64).
+	ResolveMany(ctx context.Context, ids []Identity, topic Topic, def TopicDef) ([][]ResolvedPreference, error)
+	ScheduleMany(ctx context.Context, ids []Identity) ([]DeliverySchedule, error)
 	Set(ctx context.Context, id Identity, p []Preference) error
 	SetSchedule(ctx context.Context, id Identity, s DeliverySchedule) error
 	SetTenant(ctx context.Context, realm Realm, p TenantPreference) error

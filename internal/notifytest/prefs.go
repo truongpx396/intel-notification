@@ -71,13 +71,29 @@ func (p *Preferences) Resolve(_ context.Context, id domain.Identity, topic domai
 }
 
 // ResolveMany implements ports.PreferenceStore.
-func (p *Preferences) ResolveMany(context.Context, []domain.Identity, domain.Topic, domain.TopicDef) ([][]domain.ResolvedPreference, error) {
-	return nil, nil
+func (p *Preferences) ResolveMany(ctx context.Context, ids []domain.Identity, topic domain.Topic, def domain.TopicDef) ([][]domain.ResolvedPreference, error) {
+	out := make([][]domain.ResolvedPreference, len(ids))
+	for i, id := range ids {
+		resolved, err := p.Resolve(ctx, id, topic, def)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = resolved
+	}
+	return out, nil
 }
 
 // ScheduleMany implements ports.PreferenceStore.
-func (p *Preferences) ScheduleMany(context.Context, []domain.Identity) ([]domain.DeliverySchedule, error) {
-	return nil, nil
+func (p *Preferences) ScheduleMany(ctx context.Context, ids []domain.Identity) ([]domain.DeliverySchedule, error) {
+	out := make([]domain.DeliverySchedule, len(ids))
+	for i, id := range ids {
+		s, err := p.Schedule(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = s
+	}
+	return out, nil
 }
 
 // Set upserts the recipient's choices, all or none. A pair not named is left as it

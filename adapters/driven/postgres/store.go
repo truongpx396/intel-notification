@@ -155,6 +155,23 @@ func readScoped(ctx context.Context, pool *pgxpool.Pool, id domain.Identity, fn 
 		})
 }
 
+// queueScope adds setting id's scope to a batch. It holds for the statements queued after it,
+// up to the next scope, in the one transaction the batch runs in.
+func queueScope(b *pgx.Batch, id domain.Identity) {
+	b.Queue(setScopeSQL, string(id.Realm), id.Tenant.Kind, id.Tenant.ID, id.Recipient.Kind, id.Recipient.ID)
+}
+
+// readBatch runs the statements queue adds as one read-only, repeatable-read transaction sent in
+// one round trip. Each statement's answer is taken by the function queued with it.
+func readBatch(ctx context.Context, pool *pgxpool.Pool, queue func(*pgx.Batch)) error {
+	return pgx.BeginTxFunc(ctx, pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},
+		func(tx pgx.Tx) error {
+			b := &pgx.Batch{}
+			queue(b)
+			return tx.SendBatch(ctx, b).Close()
+		})
+}
+
 // identityPredicate matches one recipient's rows, taking the identity as $1-$5, the
 // order identityArgs gives it. Statements on a recipient-scoped table state it as
 // well as relying on the policy: the policy is the guarantee, and the predicate lets

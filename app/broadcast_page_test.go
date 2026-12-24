@@ -155,3 +155,41 @@ func TestAPagePlansEachRecipientAsTheirOwnNotifyWould(t *testing.T) {
 		}
 	}
 }
+
+// shortAnswers answers for fewer recipients than it was asked about.
+type shortAnswers struct{ ports.PreferenceStore }
+
+func (s shortAnswers) ResolveMany(ctx context.Context, ids []domain.Identity, t domain.Topic, d domain.TopicDef) ([][]domain.ResolvedPreference, error) {
+	got, err := s.PreferenceStore.ResolveMany(ctx, ids, t, d)
+	return got[:len(got)-1], err
+}
+
+// A read that fails, or answers for fewer recipients than asked, ends the page with nothing written:
+// a page planned from half its answers would plan some recipients from another's.
+func TestAPageThatCannotReadItsPreferencesCommitsNothing(t *testing.T) {
+	t.Parallel()
+	for name, wrap := range map[string]func(ports.PreferenceStore) ports.PreferenceStore{
+		"the preferences fail": func(p ports.PreferenceStore) ports.PreferenceStore {
+			return failingPrefs{PreferenceStore: p, resolve: true}
+		},
+		"the schedules fail": func(p ports.PreferenceStore) ports.PreferenceStore {
+			return failingPrefs{PreferenceStore: p, schedule: true}
+		},
+		"too few answers": func(p ports.PreferenceStore) ports.PreferenceStore { return shortAnswers{p} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newBcastFx(t)
+			d := f.deps()
+			d.Prefs = wrap(d.Prefs)
+			f.pend("b-1", request(users(3)...), "")
+			e, err := app.NewBroadcastExpander(f.cfg, d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pages, err := e.Expand(t.Context()); err == nil || pages != 0 || len(f.store.commits) != 0 {
+				t.Fatalf("Expand = %d, %v with %d commits, want a fault and nothing committed", pages, err, len(f.store.commits))
+			}
+		})
+	}
+}

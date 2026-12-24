@@ -158,8 +158,9 @@ so a bounce callback finds its delivery — and the latest `provider_status`. Ra
 
 One row per broadcast, keyed by `(realm, tenant, idem_key)` — its own idempotency guard. Holds either an
 `audience` selector or an inline `recipients` list, the request template, the resolver `cursor`, a lease,
-and a status. Each page's notifications commit with the cursor advance (NR-020). Completed rows are
-deleted after the idempotency window.
+and a status. Each page's notifications commit with the cursor advance (NR-020). `last_leased_at` is when the
+job last took a turn: a lease takes the pending job that has waited longest, so broadcasts alternate pages
+([D64](design-decisions.md#d64)). Completed rows are deleted after the idempotency window.
 
 ### `notification_preferences` — recipient choices
 

@@ -32,20 +32,24 @@ const existingBroadcastSQL = `
 SELECT id::text FROM notification_broadcasts
  WHERE realm = $1 AND tenant_kind = $2 AND tenant_id = $3 AND idem_key = $4`
 
-// leaseBroadcastSQL takes the oldest pending broadcast that no live lease holds, under a
-// new token. SKIP LOCKED hands workers that look at once different broadcasts, and a lone
+// leaseBroadcastSQL takes, of the pending broadcasts no live lease holds, the one that has waited
+// longest for a turn: one that has never had a turn first, oldest first, and then the one whose
+// last turn was longest ago (D64). Each lease is a turn, so a broadcast with many pages does
+// not hold back the ones created after it, and one whose page never commits waits behind the rest
+// too. SKIP LOCKED hands workers that look at once different broadcasts, and a lone
 // one to exactly one of them. The lease is the database's clock, as every lease in the
 // engine is. $1 is the lease in microseconds.
 const leaseBroadcastSQL = `
 UPDATE notification_broadcasts b
    SET lease_token = gen_random_uuid(),
-       lease_expires_at = now() + $1::bigint * interval '1 microsecond'
+       lease_expires_at = now() + $1::bigint * interval '1 microsecond',
+       last_leased_at = now()
  WHERE (b.realm, b.tenant_kind, b.tenant_id, b.idem_key) = (
          SELECT realm, tenant_kind, tenant_id, idem_key
            FROM notification_broadcasts
           WHERE status = 'pending'
             AND (lease_expires_at IS NULL OR lease_expires_at < now())
-          ORDER BY created_at
+          ORDER BY last_leased_at NULLS FIRST, created_at
           LIMIT 1
             FOR UPDATE SKIP LOCKED)
 RETURNING b.id::text, b.realm, b.tenant_kind, b.tenant_id, b.idem_key, b.audience,
@@ -233,16 +237,14 @@ func (s *Store) CommitBroadcastPage(ctx context.Context, job domain.BroadcastJob
 		if tag.RowsAffected() == 0 {
 			return domain.ErrBroadcastLeaseLost
 		}
-		applied := 0
+		writes := make([]pageWrite, len(page))
 		for i, it := range page {
-			id := domain.Identity{Realm: job.Realm, Tenant: tenant, Recipient: it.Notification.Recipient}
-			receipt, err := s.persist(ctx, tx, id, it.Notification, it.Plan)
-			if err != nil {
-				return fmt.Errorf("commit broadcast page: item %d: %w", i, err)
-			}
-			if receipt.Applied {
-				applied++ // a replay, the guard's, wrote nothing and is not counted
-			}
+			writes[i] = pageWrite{id: domain.Identity{Realm: job.Realm, Tenant: tenant, Recipient: it.Notification.Recipient},
+				n: it.Notification, plan: it.Plan}
+		}
+		applied, err := s.persistPage(ctx, tx, writes)
+		if err != nil {
+			return fmt.Errorf("commit broadcast page: %w", err)
 		}
 		if _, err := tx.Exec(ctx, countBroadcastSQL, append(key[:4:4], applied)...); err != nil {
 			return fmt.Errorf("commit broadcast page: count: %w", err)
