@@ -883,7 +883,11 @@ type WakeSource interface {
 The algorithm every `Dispatcher` implements. Each numbered step names the outcome it can record.
 
 1. **Claim** a batch from a shard (`Queue.Claim`). Attempts are counted here (D19). Each claim of the
-   batch is then handled on its own, concurrently, so `ClaimLease` need only exceed one send. A claim whose
+   batch is then handled on its own, concurrently, so `ClaimLease` need only exceed one send. Each claim's work, its
+   send included, runs under one deadline: `ClaimLease` less a fifth of it, at most thirty seconds less,
+   counted from before the claim; a send still running then is cancelled and recorded as a retry while the
+   lease is held (D59). A channel honours that context, and a failover chain gives each member an equal
+   share of the time left. A claim whose
    attempt count passes `MaxAttempts` is finished `max_attempts` at once, unsent: a delivery that kills its
    worker on every attempt never reaches step 8 (D42).
 2. **Expired?** `DeliverBefore` passed, or reached → `expired`.
@@ -1505,7 +1509,7 @@ type Config struct {
 	RedisURL string // pre-check, live stream, quota counters
 
 	Shards       int           // 16. Changeable online (D11)
-	ClaimLease   time.Duration // 5m. Must exceed the slowest channel's send timeout
+	ClaimLease   time.Duration // 5m. A send is bounded to the lease less a fifth, at most 30s less (D59)
 	ClaimBatch   int           // 100
 	PollInterval time.Duration // 500ms: the idle ceiling on claim latency (D22)
 	ListenNotify bool          // false. Transactional NOTIFY wakeups; see D22 before enabling

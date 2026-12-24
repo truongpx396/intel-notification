@@ -1798,6 +1798,9 @@ by restoring the stub (`retire-stub`), because the tests were written while Dock
 | 2026-12-24 | R-02 | Every shard's queue depth is set, so a drained shard reads zero | `maintenance.go`: only the shards the read returned are gauged | Killed by `TestPreflightSetsTheQueueDepthOfEveryShard` | `maintenance_test.go:1207: queue depth of shard 2 = 0, false, want 1` |
 | 2026-12-24 | R-02 | Every metric the domain names has a series | `prometheus.go`: the queue depth's row removed from the table | Killed by `TestEveryMetricTheDomainNamesHasASeries` | `prometheus_test.go:83: no series for notify.queue.depth` |
 | 2026-12-24 | R-02 | The service counts in the dispatcher it builds | `service.go`: the dispatcher built without `Metrics` | Killed by `TestADeadLetteredDeliveryIsScrapedFromMetrics` | `service_integration_test.go:887: /metrics = 200, with no dead letter counted` |
+| 2026-12-24 | R-04 | A claim's work is bounded short of its lease | `dispatcher.go`: the deadline pushed a day out | Killed by `TestASendThatOutlivesItsBudgetIsRetriedUnderTheHeldLease` | `dispatcher_budget_test.go:81: the send ran [10m0s], want it cancelled after 48s` |
+| 2026-12-24 | R-04 | At most thirty seconds is kept back from a long lease | `dispatcher.go`: the margin is a fifth, uncapped | Killed by the same test's long-lease case | `dispatcher_budget_test.go:81: the send ran [4m0s], want it cancelled after 4m30s` |
+| 2026-12-24 | R-04 | A provider that hangs does not spend the chain's whole time | `failover.go`: every member gets the chain's own context | Killed by `TestEachProviderGetsAShareOfTheTimeLeft` | `budget_test.go:45: Deliver = {Outcome:0 …}, context deadline exceeded, want the second provider's delivery` |
 
 **Stage 11 (T048–T052), how the rows above were made.** Each row was run: the change was made to the committed file, the
 named suite run, the failure read, and the file restored. A row marked **SURVIVED** is a gap that was found and closed (and has a

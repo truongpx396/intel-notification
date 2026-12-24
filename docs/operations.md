@@ -100,7 +100,7 @@ queries an operator's own exporter runs against PostgreSQL: the engine does not 
 | `notify.outbox.depth` | rising for > 5 min | Deliveries are not draining. A channel is failing or workers are down |
 | `notify.outbox.oldest_age` | > 10 × `BackoffBase` | Something is stuck rather than slow — depth alone can look flat while one tenant or channel starves |
 | `notify.dlq.dead.count` | any increase | A genuine failure: someone was not told something. Labelled `channel` and `reason` (`max_attempts` or `rejected`). Suppressed and no-address outcomes never land here, and a dead letter that a stale worker's write failed to record is not counted |
-| `notify.lease.lost` | sustained non-zero | Workers are losing claims mid-send: `ClaimLease` is shorter than a channel's send time, or workers are stalling. Labelled `channel`. Each loss may mean a duplicate on a `DedupNone` channel |
+| `notify.lease.lost` | sustained non-zero | Workers are losing claims mid-send: a channel ignores its context, or workers are stalling (a send is bounded short of `ClaimLease`, [D59](../specs/001-notification-core/design-decisions.md#d59)). Labelled `channel`. Each loss may mean a duplicate on a `DedupNone` channel |
 | `notify.digest.overdue` | any window past `flush_at` + one interval | The flush job is not running; members are held, not delivered |
 | `notify.quota.exhausted` | per tenant | A tenant hit its ceiling — abuse, a bug in its producer, or a limit that needs raising |
 | `notify.partition.missing` | this month or next absent from `notifications`, `notification_deliveries` or `dead_letters` (`CheckPartitions.Missing`, one per table and month) | Provisioning lapsed; inserts dated in that month fail. Run `EnsurePartitions` |

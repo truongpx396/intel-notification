@@ -16,7 +16,7 @@ Four kinds of entry carry a tag:
 - **measured** comes from running the system rather than reading it: D38, and the amendments marked on
   D19 and D20. Each states what was run and what was not.
 - **built** comes from implementing a stage and finding the specification silent where the code had to
-  choose: D39–D58. Each names the test that holds the choice, so a later reader can tell what was
+  choose: D39–D59. Each names the test that holds the choice, so a later reader can tell what was
   decided from what merely happened.
 
 Every entry that claims a property names the test that asserts it: a schema test (`TEST n` in
@@ -1680,6 +1680,24 @@ Held by `TestTheAcknowledgementWaitsForTheCommit`, `TestAMessageIsNeverTerminate
 real PostgreSQL and a real JetStream, `TestAKillBeforeTheCommitIsARedeliveryAndNotifiesOnce`,
 `TestALostAcknowledgementIsAReplayAndNotifiesOnce` and
 `TestOverARealJetStreamAMessageDeliveredTwiceNotifiesOnceAndPoisonDoesNotBlock`.
+
+## D59 — Every send is bounded by the lease it was claimed under · *review*
+
+**Decision.** A claim's work, from its load to its send, runs under one deadline: `ClaimLease` less a fifth of it, or
+less thirty seconds when that is smaller, counted from before the claim was made. A send still running at the
+deadline is cancelled and recorded as a retry while the lease is still held. A failover chain gives each provider an
+equal share of the time left among those not yet tried, the last one all that remains.
+
+**Alternative.** State that `ClaimLease` must exceed the slowest send and leave it to the operator, or refuse at
+start-up a configuration whose worst-case chain exceeds the lease.
+
+**What goes wrong without it.** A send that outlives its lease is claimed again and sent by a second worker while the
+first is still sending: a duplicate on every channel that cannot tell, reported only afterwards as
+`notify.lease.lost`. A failover of two SMTP relays and an HTTP provider could take most of the default lease, and
+three relays more than it. A start-up check reads configured timeouts and not what a slow relay does, and cannot see
+a channel a host wrote.
+
+Held by `TestASendThatOutlivesItsBudgetIsRetriedUnderTheHeldLease` and `TestEachProviderGetsAShareOfTheTimeLeft`.
 
 ## Open decisions
 
