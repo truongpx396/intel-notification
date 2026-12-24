@@ -144,6 +144,8 @@ type serviceOpts struct {
 	twoRoles bool
 	// before changes the test's database before the service is built on it.
 	before func(*pgtest.DB)
+	// unstarted builds the service and leaves Run to the test.
+	unstarted bool
 }
 
 func startServiceWith(t *testing.T, o serviceOpts) *world {
@@ -229,6 +231,10 @@ VALUES ('local', 'email', 'resend', 0, $1::jsonb, $2)`,
 	w.svc, err = Build(t.Context(), cfg, log)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
+	}
+	if o.unstarted {
+		t.Cleanup(w.svc.Close)
+		return w
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	w.stop, w.done = stop, make(chan error, 1)
@@ -1430,5 +1436,19 @@ func TestTheServiceSaysWhichBuildItIsInMetrics(t *testing.T) {
 	want := `notify_build_info{goversion="` + runtime.Version() + `",version="` + version() + `"} 1`
 	if code != http.StatusOK || !strings.Contains(body, want) {
 		t.Errorf("/metrics = %d with no %q", code, want)
+	}
+}
+
+// R-03. A stop can reach a server before the goroutine that serves it has run, so a SIGTERM during a start is
+// still a clean stop. The servers are stopped here first, which is what that order leaves behind.
+func TestAStopThatArrivesBeforeTheListenersServeIsClean(t *testing.T) {
+	t.Parallel()
+	w := startServiceWith(t, serviceOpts{unstarted: true})
+	_ = w.svc.httpSrv.Close()
+	w.svc.grpcSrv.Stop()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := w.svc.Run(ctx); err != nil {
+		t.Errorf("Run = %v, want a clean stop", err)
 	}
 }
