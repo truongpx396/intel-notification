@@ -56,7 +56,7 @@ leaked link disables one preference, not everything), and valid for at least 60 
 | Method | Path | Purpose | Notes |
 |---|---|---|---|
 | GET | `/admin/tenants/{tenant_kind}/{tenant_id}/preferences` | A tenant's defaults and locks | Operator, or a host-authorized tenant administrator |
-| PUT | `/admin/tenants/{tenant_kind}/{tenant_id}/preferences` | Set them | Body `[{topic, channel, enabled, locked}]`. Essential topics cannot be disabled. Rows are applied in order and a refusal (`422`, with its `row`) stops there; each is an upsert, so the request is safe to retry once fixed |
+| PUT | `/admin/tenants/{tenant_kind}/{tenant_id}/preferences` | Set them | Body `[{topic, channel, enabled, locked}]`. Essential topics cannot be disabled. The rows are stored together or not at all: a refusal (`422`, with the first refused `row`) stores none of them, so a tenant is never left with half a policy. A later row for the same topic and channel replaces an earlier one |
 
 ## Operator
 

@@ -543,6 +543,9 @@ type Admin interface {
 	Erase(ctx context.Context, id Identity) (map[string]int, error)               // D35
 	ReplayDeadLetter(ctx context.Context, realm Realm, deadLetterID string) error // idempotent
 	SetTenantPreference(ctx context.Context, realm Realm, p TenantPreference) error
+	// SetTenantPreferences sets many together or none: all are checked before any is written, and a
+	// refused row is a *RowError naming the first.
+	SetTenantPreferences(ctx context.Context, realm Realm, ps []TenantPreference) error
 }
 
 // Webhook is one provider's callback endpoint, served at /webhooks/{channel}/{provider}
@@ -729,6 +732,7 @@ type PreferenceStore interface {
 	Set(ctx context.Context, id Identity, p []Preference) error
 	SetSchedule(ctx context.Context, id Identity, s DeliverySchedule) error
 	SetTenant(ctx context.Context, realm Realm, p TenantPreference) error
+	SetTenants(ctx context.Context, realm Realm, ps []TenantPreference) error // all of them, or none
 }
 
 // TopicRegistry holds topic defaults. In-code in library mode; notification_topics in

@@ -130,11 +130,19 @@ func (p *Preferences) SetTenant(_ context.Context, realm domain.Realm, tp domain
 }
 
 // SetTenants implements ports.PreferenceStore.
-func (p *Preferences) SetTenants(ctx context.Context, realm domain.Realm, ps []domain.TenantPreference) error {
-	for _, tp := range ps {
-		if err := p.SetTenant(ctx, realm, tp); err != nil {
-			return err
+func (p *Preferences) SetTenants(_ context.Context, realm domain.Realm, ps []domain.TenantPreference) error {
+	if realm == "" {
+		return errors.New("notifytest: set tenants: realm is required")
+	}
+	for i, tp := range ps {
+		if err := tp.Validate(); err != nil {
+			return fmt.Errorf("notifytest: set tenants: row %d: %w", i, err)
 		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, tp := range ps {
+		p.tenant[tenantPrefKey{realm, tp.Tenant, tp.Topic, tp.Channel}] = domain.TenantChoice{Enabled: tp.Enabled, Locked: tp.Locked}
 	}
 	return nil
 }

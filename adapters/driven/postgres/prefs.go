@@ -186,12 +186,28 @@ func (p *Preferences) SetTenant(ctx context.Context, realm domain.Realm, tp doma
 	return nil
 }
 
-// SetTenants implements ports.PreferenceStore.
+// SetTenants implements ports.PreferenceStore: the rows are sent together, in one transaction.
 func (p *Preferences) SetTenants(ctx context.Context, realm domain.Realm, ps []domain.TenantPreference) error {
-	for _, tp := range ps {
-		if err := p.SetTenant(ctx, realm, tp); err != nil {
-			return err
+	if realm == "" {
+		return errors.New("set tenant preferences: realm is required")
+	}
+	now := p.clock.Now()
+	batch := &pgx.Batch{}
+	for i, tp := range ps {
+		if err := tp.Validate(); err != nil {
+			return fmt.Errorf("set tenant preferences: row %d: %w", i, err)
 		}
+		batch.Queue(setTenantPrefSQL, string(realm), tp.Tenant.Kind, tp.Tenant.ID,
+			string(tp.Topic), string(tp.Channel), tp.Enabled, tp.Locked, now)
+	}
+	if len(ps) == 0 {
+		return nil
+	}
+	err := pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error {
+		return tx.SendBatch(ctx, batch).Close()
+	})
+	if err != nil {
+		return fmt.Errorf("set tenant preferences: %w", err)
 	}
 	return nil
 }

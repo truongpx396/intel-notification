@@ -1932,6 +1932,10 @@ by restoring the stub (`retire-stub`), because the tests were written while Dock
 | 2026-12-24 | R-19 | An essential email carries no unsubscribe link | every email carries one | Killed by `TestEmailMessageMatchesTheGoldenFiles` | `email_test.go: the message differs from essential.golden` |
 | 2026-12-24 | R-19 | The service's catalog writes through the cache it reads | it writes to the store past it | Killed by `TestATopicChangedThroughTheServiceIsSeenAtOnce` | `service_integration_test.go: k2 was stored with priority "info", <nil>, want "critical"` |
 | 2026-12-24 | R-19 | A render leaves the parsed data as it was | it writes its output into it | Killed by `TestACompiledTemplateRendersConcurrently` (race detector) | `template_compile_test.go: concurrent map writes` |
+| 2026-12-24 | R-20 | a tenant's set of defaults is stored only after every row of it has been judged | `SetTenantPreferences` writes each row as it passes the checks | Killed by `TestManyTenantPreferencesAreSetTogetherOrNotAtAll` | `admin_tenant_test.go`: 2 rows written one by one and 0 sets written, want nothing |
+| 2026-12-24 | R-20 | the database keeps a set of defaults whole or not at all | the statements of `SetTenants` run one by one on the pool | Killed by `TestTenantDefaultsTheDatabaseRefusesLeaveNoneStored` | `prefs_integration_test.go`: 1 rows stored of a set that was refused, <nil>, want none |
+| 2026-12-24 | R-20 | the fake refuses a set as the database does | the fake keeps the first row of a set it refuses | Killed by `TestPreferencesFakeRunsTheStoreContract` | the store contract's "set together or not at all" case fails |
+| 2026-12-24 | R-20 | a refused upload names the row that was refused | the 422 carries no `row` | Killed by `TestATenantsDefaultsAreSetUnderTheOperatorsRealmAndThePathsTenant` | `httpapi_test.go`: want a 422 that names the row that was refused and why |
 
 **Stage 11 (T048–T052), how the rows above were made.** Each row was run: the change was made to the committed file, the
 named suite run, the failure read, and the file restored. A row marked **SURVIVED** is a gap that was found and closed (and has a

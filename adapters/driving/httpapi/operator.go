@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/truongpx396/intel-notification/domain"
@@ -96,8 +97,8 @@ func (s *server) erase(w http.ResponseWriter, r *http.Request, realm domain.Real
 }
 
 // tenantPreferences sets a tenant's defaults and locks, in the operator's realm, for the tenant in the
-// path. Rows are applied in order and a refusal stops at its row, naming it: each is an upsert, so the
-// request is safe to retry once the refused row is fixed.
+// path. The rows are written together or not at all: a refusal names the first refused row, and nothing of
+// the request is stored.
 func (s *server) tenantPreferences(w http.ResponseWriter, r *http.Request, realm domain.Realm) {
 	var body []struct {
 		Topic   string `json:"topic"`
@@ -109,24 +110,26 @@ func (s *server) tenantPreferences(w http.ResponseWriter, r *http.Request, realm
 		return
 	}
 	tenant := domain.Tenant{Kind: r.PathValue("tenant_kind"), ID: r.PathValue("tenant_id")}
+	rows := make([]domain.TenantPreference, len(body))
 	for i, row := range body {
 		if row.Enabled == nil {
 			writeError(w, http.StatusBadRequest, "enabled is required on every row")
 			return
 		}
-		err := s.d.Admin.SetTenantPreference(r.Context(), realm, domain.TenantPreference{
+		rows[i] = domain.TenantPreference{
 			Tenant: tenant, Topic: domain.Topic(row.Topic), Channel: domain.ChannelKind(row.Channel), Enabled: *row.Enabled, Locked: row.Locked,
-		})
-		if err != nil {
-			if isRefusal(err) {
-				writeJSON(w, http.StatusUnprocessableEntity, errorBody{Error: err.Error(), Row: &i})
-				return
-			}
-			s.fail(w, err)
-			return
 		}
 	}
-	w.WriteHeader(http.StatusNoContent)
+	err := s.d.Admin.SetTenantPreferences(r.Context(), realm, rows)
+	var refused *domain.RowError
+	switch {
+	case err == nil:
+		w.WriteHeader(http.StatusNoContent)
+	case errors.As(err, &refused) && isRefusal(err):
+		writeJSON(w, http.StatusUnprocessableEntity, errorBody{Error: refused.Err.Error(), Row: &refused.Row})
+	default:
+		s.fail(w, err)
+	}
 }
 
 // putAddresses replaces one recipient's addresses on one channel, in the operator's realm: the REST twin of

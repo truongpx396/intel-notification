@@ -77,6 +77,29 @@ func (a *Admin) SetTenantPreference(ctx context.Context, realm domain.Realm, p d
 	if err := realm.Validate(); err != nil {
 		return fmt.Errorf("set tenant preference: %w", err)
 	}
+	if err := a.checkTenantPreference(ctx, realm, p); err != nil {
+		return err
+	}
+	return a.prefs.SetTenant(ctx, realm, p)
+}
+
+// SetTenantPreferences sets many of them together or none: each row is checked as SetTenantPreference checks
+// one, all of them before any is written, and they are written in one transaction. A row that is refused is a
+// *domain.RowError naming the first.
+func (a *Admin) SetTenantPreferences(ctx context.Context, realm domain.Realm, ps []domain.TenantPreference) error {
+	if err := realm.Validate(); err != nil {
+		return fmt.Errorf("set tenant preferences: %w", err)
+	}
+	for i, p := range ps {
+		if err := a.checkTenantPreference(ctx, realm, p); err != nil {
+			return &domain.RowError{Row: i, Err: err}
+		}
+	}
+	return a.prefs.SetTenants(ctx, realm, ps)
+}
+
+// checkTenantPreference refuses a row that could not be a tenant's default in realm.
+func (a *Admin) checkTenantPreference(ctx context.Context, realm domain.Realm, p domain.TenantPreference) error {
 	if err := p.Validate(); err != nil {
 		return fmt.Errorf("set tenant preference: %w", err)
 	}
@@ -95,16 +118,6 @@ func (a *Admin) SetTenantPreference(ctx context.Context, realm domain.Realm, p d
 	}
 	if def.Essential && !p.Enabled && (slices.Contains(def.DefaultChannels, p.Channel) || slices.Contains(def.Fallback, p.Channel)) {
 		return refuse("Enabled", fmt.Sprintf("topic %q is essential, so its %q channel cannot be disabled for a tenant", p.Topic, p.Channel), domain.ErrPreferenceLocked)
-	}
-	return a.prefs.SetTenant(ctx, realm, p)
-}
-
-// SetTenantPreferences sets many tenant defaults.
-func (a *Admin) SetTenantPreferences(ctx context.Context, realm domain.Realm, ps []domain.TenantPreference) error {
-	for i, p := range ps {
-		if err := a.SetTenantPreference(ctx, realm, p); err != nil {
-			return &domain.RowError{Row: i, Err: err}
-		}
 	}
 	return nil
 }
