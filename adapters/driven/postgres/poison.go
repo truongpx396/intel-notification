@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"unicode/utf8"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/truongpx396/intel-notification/domain"
 	"github.com/truongpx396/intel-notification/ports"
 )
@@ -64,8 +66,17 @@ func (s *Store) RecordPoison(ctx context.Context, m domain.PoisonMessage) error 
 	sum := sha256.Sum256([]byte(string(m.Realm) + "\x00" + m.Key))
 	sum[6], sum[8] = sum[6]&0x0f|0x80, sum[8]&0x3f|0x80 // a version 8 UUID: derived, not random
 	id := fmt.Sprintf("%x-%x-%x-%x-%x", sum[0:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
-	if _, err := s.pool.Exec(ctx, recordPoisonSQL, id, string(m.Realm), payload, m.Attempts, m.Reason, s.clock.Now(),
-		who[0], who[1], who[2], who[3]); err != nil {
+	// The check for an earlier parking cannot see one that has not committed, and dead_letters is
+	// partitioned by created_at, so no unique index can hold the id alone. Callers parking one message
+	// take turns: the second looks after the first has committed.
+	if err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, id); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, recordPoisonSQL, id, string(m.Realm), payload, m.Attempts, m.Reason, s.clock.Now(),
+			who[0], who[1], who[2], who[3])
+		return err
+	}); err != nil {
 		return fmt.Errorf("record poison: %w", err)
 	}
 	return nil
