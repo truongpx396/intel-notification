@@ -89,3 +89,62 @@ func TestASendThatOutlivesItsBudgetIsRetriedUnderTheHeldLease(t *testing.T) {
 		})
 	}
 }
+
+// releasedChannel sends until it is told to finish, or its context ends.
+type releasedChannel struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (releasedChannel) Kind() domain.ChannelKind                 { return "email" }
+func (releasedChannel) Capabilities() domain.ChannelCapabilities { return domain.ChannelCapabilities{} }
+
+func (r releasedChannel) Deliver(ctx context.Context, _ domain.Delivery) (domain.DeliveryResult, error) {
+	close(r.entered)
+	select {
+	case <-r.release:
+		return domain.DeliveryResult{Outcome: domain.Delivered}, nil
+	case <-ctx.Done():
+		return domain.DeliveryResult{}, ctx.Err()
+	}
+}
+
+// R-03: a shutdown does not abort a send in flight. The request may already have reached the provider,
+// so cutting it off and recording a retry would send it again on a channel that cannot tell. Run returns
+// once the send has ended and its outcome is recorded.
+func TestShutdownLetsASendInFlightFinish(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newLoopFx(t)
+		ch := releasedChannel{entered: make(chan struct{}), release: make(chan struct{})}
+		f.deps.Channels = notifytest.NewRegistry(ch)
+		f.deps.Store = loadStore{}
+		var once sync.Once
+		f.q.script = func(int, domain.Shard) (claims []domain.Claim, err error) {
+			once.Do(func() { claims = []domain.Claim{liveClaim("a")} })
+			return claims, nil
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		d := f.build()
+		go func() { done <- d.Run(ctx) }()
+
+		<-ch.entered
+		cancel()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("Run returned while a send was still in flight")
+		default:
+		}
+		close(ch.release)
+		if err := <-done; err != nil {
+			t.Fatalf("Run = %v", err)
+		}
+		f.q.mu.Lock()
+		defer f.q.mu.Unlock()
+		if len(f.q.finished) != 1 || f.q.finished[0].Outcome != domain.OutcomeDelivered || len(f.q.retried) != 0 {
+			t.Fatalf("finished %v, retried %v, want the send recorded as delivered", f.q.finished, f.q.retried)
+		}
+	})
+}

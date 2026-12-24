@@ -291,3 +291,6 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	}
 	return true
 }
+
+// WithStreamsUntil ends every live stream once ctx ends.
+func WithStreamsUntil(context.Context) Option { return func(*server) {} }

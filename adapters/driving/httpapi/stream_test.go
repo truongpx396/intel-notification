@@ -1,8 +1,10 @@
 package httpapi_test
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -310,5 +312,41 @@ func TestAnIdleStreamSendsAHeartbeat(t *testing.T) {
 	conn.NextCount(t)
 	if ev := conn.Next(t); ev.Name != ":" {
 		t.Errorf("next event on an idle stream = %+v, want a comment", ev)
+	}
+}
+
+// R-03: a shutting-down server ends its streams, which would otherwise hold its shutdown until it gave up,
+// and the clients reconnect elsewhere.
+func TestAStreamEndsWhenTheStreamsAreToldTo(t *testing.T) {
+	t.Parallel()
+	until, stop := context.WithCancel(t.Context())
+	defer stop()
+	f := newStreamFx(t, httpapi.WithStreamsUntil(until))
+	f.inbox.onUnread = func() (domain.UnreadCount, error) { return domain.UnreadCount{}, nil }
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.srv.URL+"/notifications/stream", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for token, id := range tokens {
+		if id == alice {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+	}
+	resp, err := f.srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body := bufio.NewReader(resp.Body)
+	if line, err := body.ReadString('\n'); err != nil || !strings.HasPrefix(line, "event: count") {
+		t.Fatalf("the stream began %q, %v", line, err)
+	}
+
+	stop()
+	if _, err := io.ReadAll(body); err != nil {
+		t.Fatalf("the stream did not end when told to: %v", err)
 	}
 }

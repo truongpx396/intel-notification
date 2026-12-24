@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -893,5 +894,77 @@ func TestADeadLetteredDeliveryIsScrapedFromMetrics(t *testing.T) {
 	}
 	if code, _ := httpGet(t, "http://"+w.svc.HTTPAddr()+"/metrics"); code != http.StatusNotFound {
 		t.Errorf("GET /metrics on the recipient-facing listener = %d, want 404", code)
+	}
+}
+
+// R-03. A stop with a live stream open ends the stream at once, lets the call in flight finish, and returns
+// well inside the grace; before, the stream held the HTTP shutdown until it gave up and the call was cut.
+func TestShutdownEndsStreamsAndLetsACallInFlightFinish(t *testing.T) {
+	t.Parallel()
+	w := startService(t, false)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	if _, err := w.catalog.UpsertTopic(ctx, "t", domain.TopicDef{DefaultChannels: []domain.ChannelKind{"in_app"}, DefaultPriority: domain.PriorityInfo}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A live stream, open.
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+w.svc.HTTPAddr()+"/notifications/stream", nil)
+	req.Header.Set("Authorization", "Bearer "+w.signer.Recipient("local", wsTenant, ada, time.Now(), 10*time.Minute))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	stream := bufio.NewReader(resp.Body)
+	if line, err := stream.ReadString('\n'); err != nil || !strings.HasPrefix(line, "event: count") {
+		t.Fatalf("the stream began %q, %v", line, err)
+	}
+
+	// A producer's call, held in flight by a lock on the table it writes.
+	lock, err := w.db.Admin.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Rollback(context.WithoutCancel(ctx)) }()
+	if _, err := lock.Exec(ctx, `LOCK TABLE notify_idem IN EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	sent := make(chan error, 1)
+	go func() {
+		_, err := w.sender.Notify(ctx, domain.Notification{Tenant: wsTenant, Recipient: ada, Topic: "t", IdemKey: "k1", Title: "Hello"})
+		sent <- err
+	}()
+	if err := eventually(10*time.Second, func() error {
+		var waiting int
+		if err := w.db.Admin.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&waiting); err != nil {
+			return final{err}
+		}
+		if waiting == 0 {
+			return errors.New("the call is not waiting on the lock yet")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	w.stop()
+	unlocked := make(chan error, 1)
+	time.AfterFunc(time.Second, func() { unlocked <- lock.Commit(ctx) })
+	if err := <-sent; err != nil {
+		t.Errorf("the call in flight at the stop failed: %v", err)
+	}
+	if err := <-unlocked; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-w.done:
+		w.done <- err // the cleanup reads it too
+	case <-time.After(30 * time.Second):
+		t.Fatal("the service did not stop")
+	}
+	if took := time.Since(start); took > 8*time.Second {
+		t.Errorf("the service took %v to stop with a stream open, want it to end the stream and stop", took)
 	}
 }
