@@ -73,6 +73,10 @@ type Admin interface {
 	// ReplayDeadLetter re-drives one dead letter, once: a second call is a no-op.
 	ReplayDeadLetter(ctx context.Context, realm domain.Realm, deadLetterID string) error
 	SetTenantPreference(ctx context.Context, realm domain.Realm, p domain.TenantPreference) error
+	// SetTenantPreferences sets many of them together or none: every row is checked as SetTenantPreference
+	// checks one before any is written, and they are written in one transaction. A refused row is a
+	// *domain.RowError naming the first of them.
+	SetTenantPreferences(ctx context.Context, realm domain.Realm, ps []domain.TenantPreference) error
 }
 
 // Catalog is the management surface of service mode (D31): what a producer in any language does through

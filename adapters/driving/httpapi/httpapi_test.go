@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -163,11 +164,12 @@ func (f *inboxFake) Unsubscribe(_ context.Context, token string) error {
 
 // adminFake is a ports.Admin that remembers each call.
 type adminFake struct {
-	mu       sync.Mutex
-	calls    []call
-	onErase  func(domain.Identity) (map[string]int, error)
-	onReplay func(id string) error
-	onTenant func(domain.TenantPreference) error
+	mu        sync.Mutex
+	calls     []call
+	onErase   func(domain.Identity) (map[string]int, error)
+	onReplay  func(id string) error
+	onTenants func([]domain.TenantPreference) error
+	onTenant  func(domain.TenantPreference) error
 }
 
 var _ ports.Admin = (*adminFake)(nil)
@@ -204,6 +206,18 @@ func (a *adminFake) SetTenantPreference(_ context.Context, r domain.Realm, p dom
 	a.rec("SetTenantPreference", domain.Identity{Realm: r}, p)
 	if a.onTenant != nil {
 		return a.onTenant(p)
+	}
+	return nil
+}
+
+func (a *adminFake) SetTenantPreferences(_ context.Context, r domain.Realm, ps []domain.TenantPreference) error {
+	args := make([]any, len(ps))
+	for i, p := range ps {
+		args[i] = p
+	}
+	a.rec("SetTenantPreferences", domain.Identity{Realm: r}, args...)
+	if a.onTenants != nil {
+		return a.onTenants(ps)
 	}
 	return nil
 }
@@ -1023,6 +1037,7 @@ func TestErasingARecipientReportsTheRowsRemoved(t *testing.T) {
 	}
 }
 
+// R-20: the rows go to the engine together, which writes all of them or none.
 func TestATenantsDefaultsAreSetUnderTheOperatorsRealmAndThePathsTenant(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
@@ -1032,24 +1047,34 @@ func TestATenantsDefaultsAreSetUnderTheOperatorsRealmAndThePathsTenant(t *testin
 		t.Fatalf("status %d %s", rec.Code, rec.Body.String())
 	}
 	calls := f.admin.Calls()
-	if len(calls) != 2 || calls[0].ID.Realm != realm {
-		t.Fatalf("calls %+v, want two, under the operator's realm", calls)
+	if len(calls) != 1 || calls[0].Method != "SetTenantPreferences" || calls[0].ID.Realm != realm {
+		t.Fatalf("calls %+v, want one with every row, under the operator's realm", calls)
 	}
-	if p := calls[0].Args[0].(domain.TenantPreference); p != (domain.TenantPreference{Tenant: domain.Tenant{Kind: "workspace", ID: "w1"}, Topic: "a", Channel: "email", Enabled: false, Locked: true}) {
-		t.Errorf("first default = %+v", p)
+	tenant := domain.Tenant{Kind: "workspace", ID: "w1"}
+	want := []any{
+		domain.TenantPreference{Tenant: tenant, Topic: "a", Channel: "email", Enabled: false, Locked: true},
+		domain.TenantPreference{Tenant: tenant, Topic: "b", Channel: "in_app", Enabled: true},
+	}
+	if !reflect.DeepEqual(calls[0].Args, want) {
+		t.Errorf("rows = %+v, want %+v", calls[0].Args, want)
 	}
 
 	f2 := newFixture(t)
-	f2.admin.onTenant = func(p domain.TenantPreference) error {
-		if p.Topic == "b" {
-			return fmt.Errorf("set tenant preference: %w", &domain.ValidationError{Problems: []domain.Problem{{Field: "Enabled", Message: `topic "b" is essential`, Err: domain.ErrPreferenceLocked}}})
-		}
-		return nil
+	f2.admin.onTenants = func([]domain.TenantPreference) error {
+		return &domain.RowError{Row: 2, Err: fmt.Errorf("set tenant preference: %w", &domain.ValidationError{Problems: []domain.Problem{{Field: "Enabled", Message: `topic "c" is essential`, Err: domain.ErrPreferenceLocked}}})}
 	}
 	rec = f2.do("PUT", "/admin/tenants/workspace/w1/preferences", "operator-secret",
-		`[{"topic":"a","channel":"email","enabled":true,"locked":false},{"topic":"b","channel":"email","enabled":false,"locked":false}]`)
-	if rec.Code != 422 || !strings.Contains(rec.Body.String(), `"row":1`) || !strings.Contains(rec.Body.String(), "essential") {
+		`[{"topic":"a","channel":"email","enabled":true},{"topic":"b","channel":"email","enabled":true},{"topic":"c","channel":"email","enabled":false}]`)
+	if rec.Code != 422 || !strings.Contains(rec.Body.String(), `"row":2`) || !strings.Contains(rec.Body.String(), "essential") {
 		t.Errorf("= %d %s, want a 422 that names the row that was refused and why", rec.Code, rec.Body.String())
+	}
+
+	// A row that does not say whether it is enabled refuses the whole body, before the engine is asked.
+	f3 := newFixture(t)
+	rec = f3.do("PUT", "/admin/tenants/workspace/w1/preferences", "operator-secret",
+		`[{"topic":"a","channel":"email","enabled":true},{"topic":"b","channel":"email"}]`)
+	if rec.Code != 400 || len(f3.admin.Calls()) != 0 {
+		t.Errorf("= %d %s after %+v, want 400 and nothing asked of the engine", rec.Code, rec.Body.String(), f3.admin.Calls())
 	}
 }
 

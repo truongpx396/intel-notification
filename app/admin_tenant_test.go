@@ -3,6 +3,7 @@ package app_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -20,7 +21,13 @@ import (
 // stopped before the store and not merely to have been refused by it too.
 type recPrefs struct {
 	*notifytest.Preferences
-	sets int
+	sets  int
+	bulks [][]domain.TenantPreference
+}
+
+func (r *recPrefs) SetTenants(ctx context.Context, realm domain.Realm, ps []domain.TenantPreference) error {
+	r.bulks = append(r.bulks, ps)
+	return r.Preferences.SetTenants(ctx, realm, ps)
 }
 
 func (r *recPrefs) SetTenant(ctx context.Context, realm domain.Realm, p domain.TenantPreference) error {
@@ -135,5 +142,34 @@ func TestNewAdminNamesEveryPortItNeeds(t *testing.T) {
 		if !strings.Contains(err.Error(), port) {
 			t.Errorf("error %q does not name %s", err, port)
 		}
+	}
+}
+
+// R-20: many defaults are checked together and then written together: one refused row writes none, and is
+// named.
+func TestManyTenantPreferencesAreSetTogetherOrNotAtAll(t *testing.T) {
+	t.Parallel()
+	a, prefs := tenantFx(t)
+	off := func(topic domain.Topic, ch domain.ChannelKind) domain.TenantPreference {
+		return domain.TenantPreference{Tenant: planID.Tenant, Topic: topic, Channel: ch}
+	}
+	err := a.SetTenantPreferences(t.Context(), planRealm, []domain.TenantPreference{off(topicOpen, "email"), off(topicOpen, "in_app"), off(topicEssential, "email"), off("nobody", "email")})
+	var row *domain.RowError
+	if !errors.As(err, &row) || row.Row != 2 || !errors.Is(err, domain.ErrPreferenceLocked) {
+		t.Fatalf("SetTenantPreferences = %v, want row 2 refused as locked", err)
+	}
+	if prefs.sets != 0 || len(prefs.bulks) != 0 {
+		t.Fatalf("%d rows written one by one and %d sets written, want nothing", prefs.sets, len(prefs.bulks))
+	}
+
+	want := []domain.TenantPreference{off(topicOpen, "email"), off(topicOpen, "in_app")}
+	if err := a.SetTenantPreferences(t.Context(), planRealm, want); err != nil {
+		t.Fatalf("SetTenantPreferences: %v", err)
+	}
+	if prefs.sets != 0 || len(prefs.bulks) != 1 || !slices.Equal(prefs.bulks[0], want) {
+		t.Fatalf("wrote %d rows one by one and the sets %+v, want the one set %+v", prefs.sets, prefs.bulks, want)
+	}
+	if err := a.SetTenantPreferences(t.Context(), "", want); err == nil {
+		t.Error("defaults in no realm were accepted")
 	}
 }

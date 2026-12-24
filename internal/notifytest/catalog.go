@@ -97,8 +97,9 @@ func (s *ScriptedCatalog) PutAddresses(ctx context.Context, id domain.Identity, 
 // ScriptedAdmin is a ports.Admin that remembers what it was asked and answers from functions: erasure
 // removes nothing and a replay succeeds, unless a test says otherwise.
 type ScriptedAdmin struct {
-	OnErase               func(context.Context, domain.Identity) (map[string]int, error)
-	OnSetTenantPreference func(context.Context, domain.Realm, domain.TenantPreference) error
+	OnErase                func(context.Context, domain.Identity) (map[string]int, error)
+	OnSetTenantPreference  func(context.Context, domain.Realm, domain.TenantPreference) error
+	OnSetTenantPreferences func(context.Context, domain.Realm, []domain.TenantPreference) error
 
 	mu    sync.Mutex
 	calls []CatalogCall
@@ -139,6 +140,15 @@ func (s *ScriptedAdmin) SetTenantPreference(ctx context.Context, realm domain.Re
 	s.record(CatalogCall{Method: "SetTenantPreference", Realm: realm, Pref: p})
 	if s.OnSetTenantPreference != nil {
 		return s.OnSetTenantPreference(ctx, realm, p)
+	}
+	return nil
+}
+
+// SetTenantPreferences implements ports.Admin.
+func (s *ScriptedAdmin) SetTenantPreferences(ctx context.Context, realm domain.Realm, ps []domain.TenantPreference) error {
+	s.record(CatalogCall{Method: "SetTenantPreferences", Realm: realm})
+	if s.OnSetTenantPreferences != nil {
+		return s.OnSetTenantPreferences(ctx, realm, ps)
 	}
 	return nil
 }

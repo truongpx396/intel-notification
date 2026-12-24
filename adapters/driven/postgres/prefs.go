@@ -186,6 +186,16 @@ func (p *Preferences) SetTenant(ctx context.Context, realm domain.Realm, tp doma
 	return nil
 }
 
+// SetTenants implements ports.PreferenceStore.
+func (p *Preferences) SetTenants(ctx context.Context, realm domain.Realm, ps []domain.TenantPreference) error {
+	for _, tp := range ps {
+		if err := p.SetTenant(ctx, realm, tp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // scheduleSQL reads a recipient's schedule. A clock time is read as HH24:MI:SS, and
 // the digest window as whole microseconds.
 const scheduleSQL = `

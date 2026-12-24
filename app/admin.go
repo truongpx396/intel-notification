@@ -98,3 +98,13 @@ func (a *Admin) SetTenantPreference(ctx context.Context, realm domain.Realm, p d
 	}
 	return a.prefs.SetTenant(ctx, realm, p)
 }
+
+// SetTenantPreferences sets many tenant defaults.
+func (a *Admin) SetTenantPreferences(ctx context.Context, realm domain.Realm, ps []domain.TenantPreference) error {
+	for i, p := range ps {
+		if err := a.SetTenantPreference(ctx, realm, p); err != nil {
+			return &domain.RowError{Row: i, Err: err}
+		}
+	}
+	return nil
+}

@@ -2,6 +2,7 @@ package notifytest
 
 import (
 	"errors"
+	"maps"
 	"reflect"
 	"slices"
 	"testing"
@@ -442,6 +443,48 @@ func PreferenceStoreContract(t *testing.T, newStore PreferenceStoreFactory) {
 				t.Error("a tenant default in no realm was accepted")
 			}
 		})
+	})
+
+	t.Run("many tenant defaults are set together or not at all", func(t *testing.T) {
+		t.Parallel()
+		p := newStore(t)
+		row := func(ch domain.ChannelKind, enabled bool) domain.TenantPreference {
+			return domain.TenantPreference{Tenant: prefAlice.Tenant, Topic: "invite", Channel: ch, Enabled: enabled}
+		}
+		resolve := func() map[domain.ChannelKind]bool {
+			t.Helper()
+			rs, err := p.Resolve(t.Context(), prefAlice, "invite", prefInviteDef)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := map[domain.ChannelKind]bool{}
+			for _, r := range rs {
+				if r.Source == domain.SourceTenant {
+					out[r.Channel] = r.Enabled
+				}
+			}
+			return out
+		}
+		bad := row("", true)
+		if err := p.SetTenants(t.Context(), prefAlice.Realm, []domain.TenantPreference{row("slack", true), bad}); err == nil {
+			t.Fatal("a set with a row that names no channel was accepted")
+		}
+		if got := resolve(); len(got) != 0 {
+			t.Fatalf("after a refused set the tenant's rows are %v, want none", got)
+		}
+		// A later row for the same pair replaces an earlier one.
+		if err := p.SetTenants(t.Context(), prefAlice.Realm, []domain.TenantPreference{row("slack", true), row("push", true), row("slack", false)}); err != nil {
+			t.Fatal(err)
+		}
+		if got := resolve(); !maps.Equal(got, map[domain.ChannelKind]bool{"slack": false, "push": true}) {
+			t.Fatalf("the tenant's rows = %v, want slack off and push on", got)
+		}
+		if err := p.SetTenants(t.Context(), "", []domain.TenantPreference{row("push", true)}); err == nil {
+			t.Error("defaults in no realm were accepted")
+		}
+		if err := p.SetTenants(t.Context(), prefAlice.Realm, nil); err != nil {
+			t.Errorf("an empty set = %v, want nothing to do", err)
+		}
 	})
 
 	t.Run("the schedule round-trips", func(t *testing.T) {

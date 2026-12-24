@@ -129,6 +129,16 @@ func (p *Preferences) SetTenant(_ context.Context, realm domain.Realm, tp domain
 	return nil
 }
 
+// SetTenants implements ports.PreferenceStore.
+func (p *Preferences) SetTenants(ctx context.Context, realm domain.Realm, ps []domain.TenantPreference) error {
+	for _, tp := range ps {
+		if err := p.SetTenant(ctx, realm, tp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Schedule implements ports.PreferenceStore. A recipient who never set one has the
 // zero schedule: immediate delivery, no quiet hours.
 func (p *Preferences) Schedule(_ context.Context, id domain.Identity) (domain.DeliverySchedule, error) {

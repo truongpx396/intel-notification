@@ -267,6 +267,9 @@ type PreferenceStore interface {
 	Set(ctx context.Context, id domain.Identity, p []domain.Preference) error
 	SetSchedule(ctx context.Context, id domain.Identity, s domain.DeliverySchedule) error
 	SetTenant(ctx context.Context, realm domain.Realm, p domain.TenantPreference) error
+	// SetTenants is SetTenant for many rows, all of them or none. A later row for the same tenant, topic and
+	// channel replaces an earlier one.
+	SetTenants(ctx context.Context, realm domain.Realm, ps []domain.TenantPreference) error
 }
 
 // TopicRegistry holds topic defaults: in code in library mode, in
