@@ -323,3 +323,25 @@ func TestTheIngestConcurrencyIsConfigurable(t *testing.T) {
 		})
 	}
 }
+
+// R-18. The owner's address is optional: without it the one role does everything, as before.
+func TestTheOwnerDSNIsOptional(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ set, want string }{
+		"unset": {"", ""},
+		"set":   {" postgres://notify_owner@db/notify ", "postgres://notify_owner@db/notify"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			kv := good()
+			kv["NOTIFY_PG_OWNER_DSN"] = tc.set
+			cfg, err := LoadConfig(env(kv))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.OwnerDSN != tc.want {
+				t.Errorf("OwnerDSN = %q, want %q", cfg.OwnerDSN, tc.want)
+			}
+		})
+	}
+}

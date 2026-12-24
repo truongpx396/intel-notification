@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/truongpx396/intel-notification/domain"
@@ -1183,5 +1184,43 @@ func TestEraseRemovesPoisonThatNamesTheRecipient(t *testing.T) {
 	}
 	if n := e.count(`SELECT count(*) FROM dead_letters WHERE recipient_id = 'u1'`); n != 1 {
 		t.Errorf("%d dead letters of u1, want the 1 it was not asked to erase", n)
+	}
+}
+
+// R-18, D65. Only partitions need an owner: a store that serves as a role which owns nothing makes and drops
+// them through the owner's pool, and everything it writes, into a month made after it was granted anything,
+// the application role may write.
+func TestPartitionsAreMadeAndDroppedAsTheOwner(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	ctx := t.Context()
+	at := time.Date(2031, 3, 15, 0, 0, 0, 0, time.UTC)
+	alone := New(e.db.App, WithClock(e.clock))
+	var pgErr *pgconn.PgError
+	if _, err := alone.EnsurePartitions(ctx, at, 1); !errors.As(err, &pgErr) || pgErr.Code != "42501" {
+		t.Fatalf("EnsurePartitions with the application role's pool alone = %v, want it refused (42501): it owns nothing", err)
+	}
+	serving := New(e.db.App, WithClock(e.clock), WithOwnerPool(e.db.Owner))
+	created, err := serving.EnsurePartitions(ctx, at, 1)
+	if err != nil || len(created) != 3 {
+		t.Fatalf("EnsurePartitions = %v, %v, want the three partitions of March 2031", created, err)
+	}
+	e.clock.Set(at)
+	id := ident("w1", "ada")
+	n := domain.Notification{Tenant: id.Tenant, Recipient: id.Recipient, Topic: "t", IdemKey: "k1", Title: "hi", Priority: domain.PriorityInfo}
+	plan := domain.DeliveryPlan{InboxVisible: true, Deliveries: []domain.PlannedDelivery{{Channel: "in_app"}}}
+	if _, err := serving.PersistAndEnqueue(ctx, nil, id, n, plan); err != nil {
+		t.Fatalf("a notification in a new month, as the application role = %v, want it written", err)
+	}
+	for _, table := range []string{"notifications_2031m03", "notification_deliveries_2031m03", "dead_letters_2031m03"} {
+		var may bool
+		if err := e.db.Admin.QueryRow(ctx, `SELECT has_table_privilege('notify_app', $1, 'SELECT, INSERT, UPDATE, DELETE')`, table).Scan(&may); err != nil || !may {
+			t.Errorf("%s: the application role may read and write it = %v, %v, want true", table, may, err)
+		}
+	}
+	e.clock.Set(time.Date(2031, 6, 1, 0, 0, 0, 0, time.UTC))
+	retired, err := serving.RetirePartitions(ctx, domain.TableNotifications, time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC))
+	if err != nil || len(retired) == 0 {
+		t.Errorf("RetirePartitions = %v, %v, want the aged month dropped as the owner", retired, err)
 	}
 }

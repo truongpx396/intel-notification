@@ -139,6 +139,10 @@ type serviceOpts struct {
 	logTo io.Writer
 	// redisVia turns Redis' address into the one the service is given, to stand something in between.
 	redisVia func(addr string) string
+	// twoRoles serves as the application role and gives the owner's address for what needs an owner (D65).
+	twoRoles bool
+	// before changes the test's database before the service is built on it.
+	before func(*pgtest.DB)
 }
 
 func startServiceWith(t *testing.T, o serviceOpts) *world {
@@ -186,10 +190,18 @@ VALUES ('local', 'email', 'resend', 0, $1::jsonb, $2)`,
 	if o.otherWebhookSecret != "" {
 		webhookSecrets = append(webhookSecrets, "other="+write("resend-webhook-secret-other", o.otherWebhookSecret))
 	}
+	if o.before != nil {
+		o.before(w.db)
+	}
+	serving, owning := dsnOf(w.db.Owner), ""
+	if o.twoRoles {
+		serving, owning = dsnOf(w.db.App), dsnOf(w.db.Owner)
+	}
 	cfg, err := LoadConfig(func(k string) string {
 		return map[string]string{
 			"NOTIFY_RESEND_WEBHOOK_SECRETS": strings.Join(webhookSecrets, ","),
-			"NOTIFY_PG_DSN":                 dsnOf(w.db.Owner),
+			"NOTIFY_PG_DSN":                 serving,
+			"NOTIFY_PG_OWNER_DSN":           owning,
 			"NOTIFY_REDIS_URL":              fmt.Sprintf("redis://%s/%d", redisAddr, redisOpt.DB),
 			"NOTIFY_REALM_BINDINGS":         bindings,
 			"NOTIFY_RECIPIENT_JWKS":         jwksSetting,
@@ -1231,5 +1243,132 @@ func TestTheServiceStaysReadyWithoutRedis(t *testing.T) {
 	cut()
 	if code, body := ready(); code != 200 || !strings.Contains(body, `"degraded":["redis"]`) {
 		t.Fatalf("readyz with Redis gone = %d %s, want 200 naming redis as degraded", code, body)
+	}
+}
+
+// R-18, D65. A service that owns nothing does everything a service does: the scenario and an erasure, which
+// between them write and delete every table a recipient is in, and provisioning, which the owner's address is for.
+// The role it serves as cannot switch isolation off.
+func TestTheServiceServesAsARoleThatDoesNotOwnTheSchema(t *testing.T) {
+	t.Parallel()
+	var out syncLog
+	// The months ahead are made by the maintenance, as the owner: the next one is dropped first, so that there
+	// is one to make.
+	next := time.Date(time.Now().UTC().Year(), time.Now().UTC().Month()+1, 1, 0, 0, 0, 0, time.UTC)
+	partition := fmt.Sprintf("notifications_%04dm%02d", next.Year(), int(next.Month()))
+	w := startServiceWith(t, serviceOpts{email: true, twoRoles: true, logTo: &out, before: func(db *pgtest.DB) {
+		if _, err := db.Owner.Exec(t.Context(), "DROP TABLE "+partition); err != nil {
+			t.Fatalf("drop %s: %v", partition, err)
+		}
+	}})
+	if failedAt, err := w.scenario(false); err != nil {
+		t.Fatalf("the scenario failed at %q: %v", failedAt, err)
+	}
+	if err := eventually(10*time.Second, func() error {
+		var exists bool
+		if err := w.db.Admin.QueryRow(t.Context(), `SELECT to_regclass($1) IS NOT NULL`, partition).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return fmt.Errorf("%s is not there", partition)
+		}
+		return nil
+	}); err != nil {
+		t.Errorf("provisioning as the owner: %v", err)
+	}
+	req, _ := http.NewRequest(http.MethodPost, "http://"+w.svc.HTTPAddr()+"/admin/erasure",
+		strings.NewReader(`{"tenant":{"kind":"workspace","id":"w1"},"recipient":{"kind":"user","id":"ada"}}`))
+	req.Header.Set("Authorization", "Bearer operator-secret")
+	r, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(r.Body)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		t.Errorf("erasure = %d %s, want 200", r.StatusCode, body)
+	}
+	if _, err := w.db.App.Exec(t.Context(), `ALTER TABLE notifications NO FORCE ROW LEVEL SECURITY`); err == nil {
+		t.Error("the serving role switched FORCE off: it owns the table")
+	}
+	if log := out.String(); strings.Contains(log, "permission denied") || strings.Contains(log, "42501") {
+		t.Errorf("the service was refused something it needs:\n%s", log)
+	}
+	if log := out.String(); strings.Contains(log, "owns the schema") {
+		t.Errorf("warned that the serving role owns the schema, and it does not:\n%s", log)
+	}
+}
+
+// R-18. A serving role that owns the schema is told: it can switch off what isolates its recipients.
+func TestTheServiceWarnsWhenTheServingRoleOwnsTheSchema(t *testing.T) {
+	t.Parallel()
+	var out syncLog
+	startServiceWith(t, serviceOpts{logTo: &out})
+	if !strings.Contains(out.String(), "owns the schema") {
+		t.Errorf("no warning that the role can disable row-level security:\n%s", out.String())
+	}
+}
+
+// R-18. The owner's address must be an owner's: a role that cannot make a partition, or one that bypasses
+// row-level security, is refused at startup and not at the first month that is missing. A process that runs no
+// maintenance does not use it.
+func TestTheServiceChecksTheOwnersRole(t *testing.T) {
+	t.Parallel()
+	db := pgtest.New(t)
+	redisOpt := redistest.New(t).Client.Options()
+	for name, tc := range map[string]struct {
+		role, owner string
+		want        string // empty: it starts
+	}{
+		"a role that owns nothing": {"all", dsnOf(db.App), "does not own"},
+		"a superuser":              {"all", dsnOf(db.Admin), "row-level security"},
+		"an api process":           {"api", dsnOf(db.App), ""},
+		"the owner":                {"worker", dsnOf(db.Owner), ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := LoadConfig(func(k string) string {
+				return map[string]string{
+					"NOTIFY_PG_DSN": dsnOf(db.App), "NOTIFY_PG_OWNER_DSN": tc.owner, "NOTIFY_ROLE": tc.role,
+					"NOTIFY_REDIS_URL":      fmt.Sprintf("redis://%s/%d", redisOpt.Addr, redisOpt.DB),
+					"NOTIFY_REALM_BINDINGS": "p=local", "NOTIFY_RECIPIENT_JWKS": "local=https://host.example.test/jwks.json",
+					"NOTIFY_HTTP_ADDR": "127.0.0.1:0", "NOTIFY_GRPC_ADDR": "127.0.0.1:0", "NOTIFY_METRICS_ADDR": "off",
+				}[k]
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc, err := Build(t.Context(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			if svc != nil {
+				svc.Close()
+			}
+			switch {
+			case tc.want == "" && err != nil:
+				t.Errorf("Build = %v, want it to start", err)
+			case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+				t.Errorf("Build = %v, want a refusal saying %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// R-18. `notifyd migrate` applies the schema as the owner when the owner's address is given, and it is the
+// owner's tables that the application role is then granted.
+func TestTheMigrateCommandPrefersTheOwnersAddress(t *testing.T) {
+	t.Parallel()
+	db := pgtest.NewBare(t)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if code := run(t.Context(), []string{"migrate"}, env(map[string]string{"NOTIFY_PG_DSN": dsnOf(db.App)}), log); code != 1 {
+		t.Errorf("migrate as a role that may create nothing exits %d, want 1", code)
+	}
+	both := map[string]string{"NOTIFY_PG_DSN": dsnOf(db.App), "NOTIFY_PG_OWNER_DSN": dsnOf(db.Owner)}
+	if code := run(t.Context(), []string{"migrate"}, env(both), log); code != 0 {
+		t.Fatalf("migrate exits %d, want 0: the owner's address is the one that migrates", code)
+	}
+	if err := migrations.Check(t.Context(), db.App); err != nil {
+		t.Errorf("Check as the application role = %v, want the schema, readable by it", err)
+	}
+	if code := run(t.Context(), []string{"migrate"}, env(map[string]string{"NOTIFY_PG_OWNER_DSN": dsnOf(db.Owner)}), log); code != 0 {
+		t.Errorf("migrate with the owner's address alone exits %d, want 0", code)
 	}
 }

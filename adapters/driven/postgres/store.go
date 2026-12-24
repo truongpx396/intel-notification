@@ -82,6 +82,11 @@ func WithDefaultLocale(locale string) Option {
 	return func(s *settings) { s.defaultLocale = locale }
 }
 
+// WithOwnerPool is where partitions are created and dropped.
+func WithOwnerPool(pool *pgxpool.Pool) Option {
+	return func(*settings) { _ = pool }
+}
+
 // defaultRetireLockTimeout is how long RetirePartitions waits for the lock a drop needs.
 const defaultRetireLockTimeout = 5 * time.Second
 

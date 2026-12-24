@@ -38,7 +38,11 @@ import (
 const (
 	ownerRole     = "notify_owner"
 	ownerPassword = "owner"
-	templateDB    = "notify_template"
+	// appRole is the role a deployment serves as (D65): it reads and writes what the owner creates, by the
+	// owner's default privileges, and owns nothing.
+	appRole     = "notify_app"
+	appPassword = "app"
+	templateDB  = "notify_template"
 )
 
 // Prepare runs against the template, as the owner, before it is frozen — for
@@ -119,6 +123,7 @@ func start(ctx context.Context, prepare Prepare) (*cluster, error) {
 	}
 	for _, stmt := range []string{
 		fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOBYPASSRLS", ownerRole, ownerPassword),
+		fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOBYPASSRLS", appRole, appPassword),
 		"CREATE DATABASE " + templateDB,
 	} {
 		if _, err := c.admin.Exec(ctx, stmt); err != nil {
@@ -129,7 +134,7 @@ func start(ctx context.Context, prepare Prepare) (*cluster, error) {
 		return c, fmt.Errorf("build template: %w", err)
 	}
 	if prepare != nil {
-		owner, err := c.pool(ctx, templateDB, true)
+		owner, err := c.pool(ctx, templateDB, ownerRole, ownerPassword)
 		if err != nil {
 			return c, err
 		}
@@ -167,7 +172,7 @@ func (c *cluster) buildTemplate(ctx context.Context) error {
 	defer func() { _ = super.Close(ctx) }()
 	// PostgreSQL 15+ no longer lets PUBLIC create in the public schema; the owner needs CREATE to
 	// build it and to provision partitions.
-	if _, err := super.Exec(ctx, "GRANT USAGE, CREATE ON SCHEMA public TO "+ownerRole); err != nil {
+	if err := grantSchema(ctx, super); err != nil {
 		return err
 	}
 	owned := cfg.Copy()
@@ -181,12 +186,28 @@ func (c *cluster) buildTemplate(ctx context.Context) error {
 	return err
 }
 
-func (c *cluster) pool(ctx context.Context, database string, asOwner bool) (*pgxpool.Pool, error) {
+// grantSchema is what a deployment grants in a database before it is migrated (deploy/initdb): the owner may
+// create in it, and what the owner creates the application role may read and write.
+func grantSchema(ctx context.Context, super *pgx.Conn) error {
+	for _, stmt := range []string{
+		"GRANT USAGE, CREATE ON SCHEMA public TO " + ownerRole,
+		"GRANT USAGE ON SCHEMA public TO " + appRole,
+		"ALTER DEFAULT PRIVILEGES FOR ROLE " + ownerRole + " IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO " + appRole,
+	} {
+		if _, err := super.Exec(ctx, stmt); err != nil {
+			return fmt.Errorf("%s: %w", stmt, err)
+		}
+	}
+	return nil
+}
+
+// pool is a pool on database as the superuser, or as the role and password given.
+func (c *cluster) pool(ctx context.Context, database, role, password string) (*pgxpool.Pool, error) {
 	cfg := c.super.Copy()
 	cfg.ConnConfig.Database = database
 	cfg.MaxConns = 4
-	if asOwner {
-		cfg.ConnConfig.User, cfg.ConnConfig.Password = ownerRole, ownerPassword
+	if role != "" {
+		cfg.ConnConfig.User, cfg.ConnConfig.Password = role, password
 	}
 	return pgxpool.NewWithConfig(ctx, cfg)
 }
@@ -220,8 +241,10 @@ func (c *cluster) stop() {
 // DB is one test's private database.
 type DB struct {
 	Name string
-	// Owner is the non-superuser table owner: the role the engine runs as.
+	// Owner is the non-superuser table owner: the role the engine runs as, in a deployment with one role.
 	Owner *pgxpool.Pool
+	// App reads and writes and owns nothing: the role a deployment with two serves as (D65).
+	App *pgxpool.Pool
 	// Admin is a superuser on the same database, for fixtures that must bypass
 	// row-level security. Never hand it to the code under test.
 	Admin *pgxpool.Pool
@@ -248,8 +271,7 @@ func NewBare(tb testing.TB) *DB {
 			return err
 		}
 		defer func() { _ = conn.Close(ctx) }()
-		_, err = conn.Exec(ctx, "GRANT USAGE, CREATE ON SCHEMA public TO "+ownerRole)
-		return err
+		return grantSchema(ctx, conn)
 	})
 }
 
@@ -263,20 +285,27 @@ func newDB(tb testing.TB, create func(ctx context.Context, name string) error) *
 	if err := create(ctx, name); err != nil {
 		tb.Fatalf("pgtest: create the database: %v", err)
 	}
-	owner, err := shared.pool(ctx, name, true)
+	owner, err := shared.pool(ctx, name, ownerRole, ownerPassword)
 	if err != nil {
 		tb.Fatalf("pgtest: owner pool: %v", err)
 	}
-	admin, err := shared.pool(ctx, name, false)
+	app, err := shared.pool(ctx, name, appRole, appPassword)
 	if err != nil {
 		owner.Close()
+		tb.Fatalf("pgtest: application pool: %v", err)
+	}
+	admin, err := shared.pool(ctx, name, "", "")
+	if err != nil {
+		owner.Close()
+		app.Close()
 		tb.Fatalf("pgtest: admin pool: %v", err)
 	}
 	tb.Cleanup(func() {
 		owner.Close()
+		app.Close()
 		admin.Close()
 		_, _ = shared.admin.Exec(context.Background(),
 			"DROP DATABASE IF EXISTS "+pgx.Identifier{name}.Sanitize()+" WITH (FORCE)")
 	})
-	return &DB{Name: name, Owner: owner, Admin: admin}
+	return &DB{Name: name, Owner: owner, App: app, Admin: admin}
 }

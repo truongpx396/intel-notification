@@ -21,6 +21,9 @@ import (
 type Config struct {
 	Engine notify.Config
 
+	// OwnerDSN, when set, is how the role that owns the schema connects, for what only an owner may do.
+	OwnerDSN string
+
 	// HTTPAddr serves the recipient REST surface, the SSE relay, the operator routes and health.
 	HTTPAddr string
 	// GRPCAddr serves the producer and management surface. It is a capability to send as a product, so it
