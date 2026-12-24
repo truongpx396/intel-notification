@@ -676,3 +676,29 @@ func TestAListenerThatFailsOrEndsLeavesTheDispatcherPolling(t *testing.T) {
 		})
 	}
 }
+
+// R-02: each delivery the dispatcher ends is counted by its channel and outcome, and
+// each claim is timed, so an operator can see what a worker does and how long the
+// database takes to hand it work.
+func TestTheDispatcherCountsItsDeliveriesAndTimesItsClaims(t *testing.T) {
+	t.Parallel()
+	f := newLoopFx(t)
+	metrics := notifytest.NewMetrics()
+	f.deps.Metrics = metrics
+	f.q.onClaim = func() { f.clock.Advance(7 * time.Millisecond) }
+	f.q.script = func(int, domain.Shard) ([]domain.Claim, error) {
+		return []domain.Claim{expiredClaim("a", f.clock)}, nil
+	}
+	d := f.build()
+
+	if n, err := d.Drain(t.Context(), 0, 1); err != nil || n != 1 {
+		t.Fatalf("Drain = %d, %v", n, err)
+	}
+	if n := metrics.CountWith(domain.MetricDeliveries, map[string]string{domain.LabelChannel: "email", domain.LabelOutcome: "expired"}); n != 1 {
+		t.Errorf("%d deliveries counted as expired on email, want 1", n)
+	}
+	observed := metrics.Observed(domain.MetricClaimDuration)
+	if len(observed) != 1 || observed[0].Duration != 7*time.Millisecond {
+		t.Errorf("claim durations = %+v, want one of 7ms", observed)
+	}
+}

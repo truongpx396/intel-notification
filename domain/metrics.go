@@ -33,7 +33,29 @@ const (
 	// forced into because the WAL filled, since its statistics were reset (NR-037,
 	// D38). Alarm when it rises faster than the checkpoints taken on schedule.
 	MetricDBCheckpointsRequested = "notify.db.checkpoints_requested"
+
+	// MetricDeliveries counts each delivery the dispatcher ended or set back to wait,
+	// by what happened to it. Labels: channel, and outcome (a terminal outcome, or
+	// OutcomeRetry).
+	MetricDeliveries = "notify.deliveries"
+
+	// MetricClaimDuration is how long one claim of the queue took (a duration).
+	MetricClaimDuration = "notify.dispatch.claim.duration"
+
+	// MetricQueueDepth is a gauge: the deliveries waiting in the queue, set by the
+	// preflight of the worker that holds its lease. Label: shard.
+	MetricQueueDepth = "notify.queue.depth"
+
+	// The surfaces' request counts and latencies. Labels: route or method, and code.
+	MetricHTTPRequests = "notify.http.requests"
+	MetricHTTPDuration = "notify.http.duration"
+	MetricGRPCRequests = "notify.grpc.requests"
+	MetricGRPCDuration = "notify.grpc.duration"
 )
+
+// OutcomeRetry is the outcome label of a delivery set back to wait, which is not a
+// terminal outcome.
+const OutcomeRetry = "retry"
 
 // The labels those counters carry.
 const (
@@ -42,4 +64,9 @@ const (
 	LabelTable     = "table"
 	LabelMonth     = "month"
 	LabelPartition = "partition"
+	LabelOutcome   = "outcome"
+	LabelShard     = "shard"
+	LabelRoute     = "route"
+	LabelMethod    = "method"
+	LabelCode      = "code"
 )

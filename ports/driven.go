@@ -509,6 +509,15 @@ type GaugeMetrics interface {
 	Gauge(name string, value float64, labels map[string]string)
 }
 
+// TimedMetrics is the optional part of Metrics that holds durations, for a histogram
+// (domain.MetricClaimDuration, the surfaces' latencies). A Metrics that does not
+// implement it observes nothing.
+type TimedMetrics interface {
+	Metrics
+	// Observe records that what name measures took d, for the given labels.
+	Observe(name string, d time.Duration, labels map[string]string)
+}
+
 // StepHook is called as the dispatcher reaches each of its nine steps, before the
 // step does its work (domain.DispatchStep). It exists so a test can stand in for a
 // worker that is held at a step, or that dies there: an implementation may block,

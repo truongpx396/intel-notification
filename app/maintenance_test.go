@@ -1180,3 +1180,24 @@ func TestThePreflightJobHandsItsWarningsToTheHandler(t *testing.T) {
 		t.Fatalf("the handler was given %v, want the one warning", got)
 	}
 }
+
+// R-02: the preflight sets the queue depth of every shard, so a shard that drained reads
+// zero and not what it last held.
+func TestPreflightSetsTheQueueDepthOfEveryShard(t *testing.T) {
+	t.Parallel()
+	f := newMaintFx()
+	f.cfg.Shards = 3
+	c := maintHealthy()
+	c.QueueDepth = map[domain.Shard]int64{0: 4, 2: 1}
+	f.store.conditions = []domain.DatabaseConditions{c}
+	m := f.build(t, "me")
+
+	if _, err := m.Preflight(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for shard, want := range map[string]float64{"0": 4, "1": 0, "2": 1} {
+		if got, ok := f.metrics.GaugeWith(domain.MetricQueueDepth, map[string]string{domain.LabelShard: shard}); !ok || got != want {
+			t.Errorf("queue depth of shard %s = %v, %v, want %v", shard, got, ok, want)
+		}
+	}
+}
