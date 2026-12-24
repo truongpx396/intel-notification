@@ -66,6 +66,33 @@ If you change a job's interval (`WithJobInterval`, `WithFlushInterval`), scale i
 or the lease's floor of 30 s plus the interval for `digest_flush`. The same threshold serves both alarms. A job
 that has never finished has a null `last_finished_at`, which the failing alarm counts as old.
 
+## Metrics
+
+`notifyd` serves Prometheus series at `/metrics` on `NOTIFY_METRICS_ADDR` (`:9100`, or `off`), a listener of its
+own that needs no credential and belongs on an internal network. A library host passes any
+`ports.Metrics` as `app.Deps.Metrics`; `adapters/driven/metrics/prometheus` is the one the service uses.
+
+| Series | Labels | Set by |
+|---|---|---|
+| `notify_dlq_dead_count_total` | `channel`, `reason` | dispatcher |
+| `notify_lease_lost_total` | `channel` | dispatcher |
+| `notify_deliveries_total` | `channel`, `outcome` (a terminal outcome, or `retry`) | dispatcher |
+| `notify_dispatch_claim_duration_seconds` | | dispatcher |
+| `notify_queue_depth` | `shard` | the replica that holds the `preflight` lease, once a minute |
+| `notify_partition_missing_total` | `table`, `month` | the replica that holds the `partition_provision` lease |
+| `notify_partition_unscoped_total` | `partition` | the same. Alarm on any value above zero |
+| `notify_db_oldest_xmin_age_seconds`, `notify_db_checkpoints_requested` | | the replica that holds the `preflight` lease |
+| `notify_http_requests_total`, `notify_http_request_duration_seconds` | `route`, `method`, `code` | the REST surface |
+| `notify_grpc_requests_total`, `notify_grpc_request_duration_seconds` | `method`, `code` | the gRPC surface |
+
+The gauges a single replica sets are absent from the others: aggregate them with `max` across replicas. The Go runtime's
+and the process's own series are there too.
+
+The alarms below name the engine's metrics by their dotted names, which map to the series above (`notify.dlq.dead.count`
+is `notify_dlq_dead_count_total`; `notify.outbox.depth` is `notify_queue_depth`). The rest, the job alarms,
+`notify.digest.overdue`, `notify.quota.exhausted`, `notify.outbox.oldest_age` and `notify.outbox.dead_tuples`, are
+queries an operator's own exporter runs against PostgreSQL: the engine does not count them.
+
 ## Alarms worth having
 
 | Alarm | Threshold | Why it matters |

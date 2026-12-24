@@ -642,6 +642,10 @@ type Maintenance interface {
 	// this database that pins vacuum (a snapshot or an assigned id), whether the role can see other roles'
 	// sessions, the WAL written, and the checkpoints taken. domain.AssessDatabase judges it (NR-037).
 	DatabaseConditions(ctx context.Context) (DatabaseConditions, error)
+	// QueueDepth is the deliveries waiting in the queue, per shard, for the gauge a backlog is watched by;
+	// a shard with none is absent. A read of its own, so a role that cannot read the queue still gets its
+	// database's conditions.
+	QueueDepth(ctx context.Context) (map[Shard]int64, error)
 }
 
 // Store is the persist and read path: implemented by adapters/driven/postgres (T015,
@@ -827,20 +831,30 @@ type IDSource interface{ New() string } // UUIDv7
 
 // Metrics counts what an operator alarms on (docs/operations.md): domain.MetricLeaseLost
 // ("notify.lease.lost", label channel) and domain.MetricDeadLetter ("notify.dlq.dead.count", labels
-// channel and reason). Labels are a small closed set, never a tenant or a recipient. nil ⇒ nothing is
-// counted.
+// channel and reason), domain.MetricDeliveries (labels channel and outcome: a terminal outcome or
+// "retry"), and the surfaces' request counts. Labels are a small closed set, never a tenant or a
+// recipient. nil ⇒ nothing is counted. In service mode notifyd serves them at /metrics on a listener of
+// its own (adapters/driven/metrics/prometheus): an alarm nothing exposes is silent.
 type Metrics interface {
 	Inc(name string, labels map[string]string)
 }
 
 // GaugeMetrics is the optional second half of Metrics, for the levels that are not counts: the maintenance
-// preflight sets domain.MetricDBOldestXminAge ("notify.db.oldest_xmin_age", seconds) and
-// domain.MetricDBCheckpointsRequested through it, and the partition check raises
+// preflight sets domain.MetricDBOldestXminAge ("notify.db.oldest_xmin_age", seconds),
+// domain.MetricDBCheckpointsRequested and domain.MetricQueueDepth (label shard) through it, and the partition check raises
 // domain.MetricPartitionMissing (labels table, month) and domain.MetricPartitionUnscoped (label partition)
 // through Inc. A Metrics that does not implement it is simply not given the levels.
 type GaugeMetrics interface {
 	Metrics
 	Gauge(name string, value float64, labels map[string]string)
+}
+
+// TimedMetrics is the optional part that holds durations, for a histogram: the dispatcher's claim
+// (domain.MetricClaimDuration) and each surface's request (domain.MetricHTTPDuration,
+// domain.MetricGRPCDuration). A Metrics that does not implement it observes nothing.
+type TimedMetrics interface {
+	Metrics
+	Observe(name string, took time.Duration, labels map[string]string)
 }
 
 // StepHook is called as the dispatcher reaches each of its nine steps, before the step's work. A test
