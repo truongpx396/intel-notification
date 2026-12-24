@@ -25,7 +25,15 @@ const (
 	// context that outlives the worker's shutdown, so a delivery that was sent is
 	// recorded, and this keeps a database that has hung from holding the worker.
 	recordTimeout = 30 * time.Second
+
+	// maxRecordMargin is the most of a lease kept back from the send for recording its
+	// outcome while the lease is still held.
+	maxRecordMargin = 30 * time.Second
 )
+
+// sendBudget is how long a claim's work, its send included, may take: the lease less a
+// fifth of it, or maxRecordMargin when that is less.
+func sendBudget(lease time.Duration) time.Duration { return lease - min(lease/5, maxRecordMargin) }
 
 // Dispatcher is the worker: ports.Dispatcher over the queue, the store and the
 // channels. It claims deliveries and runs each through the nine steps in
@@ -42,8 +50,10 @@ const (
 // A claimed batch is handled concurrently, one goroutine per claim, because the lease
 // of the whole batch runs from the claim: handled one by one, a batch of 100 slow
 // sends outlives ClaimLease although no single send does, and the later deliveries are
-// re-driven while the first worker is still going to send them. ClaimLease need only
-// exceed one send.
+// re-driven while the first worker is still going to send them. Each claim's work, its
+// send included, runs under a deadline short of the lease (sendBudget), so a send that
+// would outlive the lease is cancelled and recorded as a retry while the lease is held,
+// and never re-driven while it is still going.
 type Dispatcher struct {
 	cfg          notify.Config
 	channels     ports.ChannelRegistry
@@ -237,6 +247,8 @@ func (d *Dispatcher) Drain(ctx context.Context, shard domain.Shard, max int) (in
 	start := d.clock.Now()
 	claims, err := d.queue.Claim(ctx, shard, max, d.cfg.ClaimLease)
 	d.observe(domain.MetricClaimDuration, d.clock.Now().Sub(start), nil)
+	// The lease runs from the claim, so the budget is counted from before it was made.
+	deadline := start.Add(sendBudget(d.cfg.ClaimLease))
 	if err != nil {
 		return 0, fmt.Errorf("drain shard %d: %w", shard, err)
 	}
@@ -265,7 +277,7 @@ func (d *Dispatcher) Drain(ctx context.Context, shard domain.Shard, max int) (in
 					}
 				}
 			}()
-			err := d.handle(ctx, topics, c)
+			err := d.handle(ctx, topics, c, deadline)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -282,10 +294,12 @@ func (d *Dispatcher) Drain(ctx context.Context, shard domain.Shard, max int) (in
 	return handled, errors.Join(errs...)
 }
 
-// handle runs one claim through the nine steps. It returns an error only for a write
-// that failed, which leaves the claim to lapse; a lost lease, a retry and every
-// ending are outcomes, not errors.
-func (d *Dispatcher) handle(ctx context.Context, topics *topicCache, c domain.Claim) error {
+// handle runs one claim through the nine steps, its work bounded by deadline. It returns
+// an error only for a write that failed, which leaves the claim to lapse; a lost lease, a
+// retry and every ending are outcomes, not errors.
+func (d *Dispatcher) handle(ctx context.Context, topics *topicCache, c domain.Claim, deadline time.Time) error {
+	ctx, cancel := context.WithTimeout(ctx, deadline.Sub(d.clock.Now()))
+	defer cancel()
 	e := c.Entry
 	d.reach(ctx, domain.StepClaim)
 
@@ -378,6 +392,9 @@ func (d *Dispatcher) handle(ctx context.Context, topics *topicCache, c domain.Cl
 		delivery.Notification = *n
 	}
 	d.reach(ctx, domain.StepDeliver)
+	if ctx.Err() != nil {
+		return d.fail(ctx, c, 0, "the claim's send budget was spent before it could be sent")
+	}
 	res, derr := guarded(d, "channel "+string(e.Channel), func() (domain.DeliveryResult, error) { return ch.Deliver(ctx, delivery) })
 
 	// 8. Record.

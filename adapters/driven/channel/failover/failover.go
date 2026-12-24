@@ -99,6 +99,17 @@ func (c *Channel) NormalizeAddress(v string) string {
 	return v
 }
 
+// share is the context of one member when left members are not yet tried: an equal share of
+// the time left to the chain, so one that hangs cannot spend what the others need. A chain
+// with no deadline, and the last member, get the chain's own.
+func share(ctx context.Context, left int) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Deadline()
+	if !ok || left <= 1 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, time.Until(deadline)/time.Duration(left))
+}
+
 // Deliver implements ports.Channel. Every member is handed the same delivery, key
 // included. When none can send, the result is Retry, whose RetryAfter is the
 // earliest any member offered (none, if any offered none: one provider's hint does
@@ -111,7 +122,9 @@ func (c *Channel) Deliver(ctx context.Context, d domain.Delivery) (domain.Delive
 		if err := ctx.Err(); err != nil {
 			return domain.DeliveryResult{}, err
 		}
-		r, err := m.Deliver(ctx, d)
+		mctx, cancel := share(ctx, len(c.members)-i)
+		r, err := m.Deliver(mctx, d)
+		cancel()
 		var hint time.Duration
 		var detail string
 		switch {
