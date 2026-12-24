@@ -50,6 +50,8 @@ var table = map[string]series{
 		"Checks that found a partitioned table with no partition for this month or the next.", []string{domain.LabelTable, domain.LabelMonth}},
 	domain.MetricPartitionUnscoped: {counter, "notify_partition_unscoped_total",
 		"Checks that found a partition recipient scoping does not hold on: an isolation incident.", []string{domain.LabelPartition}},
+	domain.MetricBuildInfo: {gauge, "notify_build_info",
+		"Always 1: its labels name the build that answers.", []string{domain.LabelVersion, domain.LabelGoVersion}},
 	domain.MetricIdemMismatch: {counter, "notify_idempotency_mismatch_total",
 		"Replays that said something else than their key was accepted for: a producer is reusing keys.", []string{domain.LabelRealm}},
 	domain.MetricDBOldestXminAge: {gauge, "notify_db_oldest_xmin_age_seconds",

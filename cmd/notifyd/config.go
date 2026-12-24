@@ -174,6 +174,11 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	e.DefaultLocale = str("NOTIFY_DEFAULT_LOCALE", "")
 	e.ListenNotify = flag("NOTIFY_LISTEN_NOTIFY")
 
+	level, levelErr := logLevel(getenv)
+	if levelErr != nil {
+		bad("NOTIFY_LOG_LEVEL", "%q is not debug, info, warn or error", getenv("NOTIFY_LOG_LEVEL"))
+	}
+	c.LogLevel = level
 	c.HTTPAddr = str("NOTIFY_HTTP_ADDR", ":8080")
 	c.GRPCAddr = str("NOTIFY_GRPC_ADDR", ":9090")
 	if c.MetricsAddr = str("NOTIFY_METRICS_ADDR", ":9100"); strings.EqualFold(c.MetricsAddr, "off") {

@@ -1994,6 +1994,11 @@ by restoring the stub (`retire-stub`), because the tests were written while Dock
 | 2026-12-24 | R-31 | a held critical row is skipped, not waited for | `postgres/queue.go`: `SKIP LOCKED` is dropped from the first part | Killed by `TestClaimSkipsACriticalRowAnotherClaimerHolds` | `queue_integration_test.go:615: session B blocked on the critical row A holds` |
 | 2026-12-24 | R-31 | no row is taken by both parts of one claim | `postgres/queue.go`: `priority <> 'critical'` is dropped from the second part | SURVIVED: no single claim had an old critical row and room for more | |
 | 2026-12-24 | R-31 | the same, with one claim of an old critical row and more | the same | Killed by `TestClaimTakesCriticalWorkBeforeAnOlderBacklog` | `queue_integration_test.go:586: a claim of three = [two ids], want both critical rows and the oldest of the rest` |
+| 2026-12-24 | R-32 | the version the link gave is the one said | `cmd/notifyd/version.go`: the linked value is never used | Killed by `TestTheVersionIsTheOneTheBuildWasGivenOrElseTheModules` | `version_test.go:27: given at the link: buildVersion = "v0.0.0-20261224-abcdef", want "v1.2.3"` |
+| 2026-12-24 | R-32 | `NOTIFY_LOG_LEVEL` decides what is written | `cmd/notifyd/version.go`: the logger is always at info | Killed by `TestTheLogLevelSaysWhatIsWritten` | `version_test.go:52: debug: at-debug written = false, want true` |
+| 2026-12-24 | R-32 | the first log line names the version | `cmd/notifyd/main.go`: the version is left out of it | Killed by `TestTheStartupLogNamesTheVersion` | `version_test.go:68: the first log line {…} has no "version":"(devel)"` |
+| 2026-12-24 | R-32 | the build is scraped | `cmd/notifyd/service.go`: the gauge is set to 0 | Killed by `TestTheServiceSaysWhichBuildItIsInMetrics` | `service_integration_test.go:1432: /metrics = 200 with no "notify_build_info{…} 1"` |
+| 2026-12-24 | R-32 | a level that is not one is refused | `cmd/notifyd/config.go`: it is not reported | Killed by `TestTheLogLevelIsConfigurable` | `config_test.go:371: err = <nil>, want NOTIFY_LOG_LEVEL refused` |
 
 **Stage 11 (T048–T052), how the rows above were made.** Each row was run: the change was made to the committed file, the
 named suite run, the failure read, and the file restored. A row marked **SURVIVED** is a gap that was found and closed (and has a

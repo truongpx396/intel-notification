@@ -74,6 +74,8 @@ const OutcomeRetry = "retry"
 const (
 	LabelChannel    = "channel"
 	LabelRealm      = "realm"
+	LabelVersion    = "version"
+	LabelGoVersion  = "goversion"
 	LabelReason     = "reason"
 	LabelTable      = "table"
 	LabelMonth      = "month"

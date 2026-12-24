@@ -95,6 +95,7 @@ own that needs no credential and belongs on an internal network. A library host 
 | `notify_dependency_up` | `dependency` | each `/readyz` probe: `0` while Redis does not answer |
 | `notify_partition_missing_total` | `table`, `month` | the replica that holds the `partition_provision` lease |
 | `notify_partition_unscoped_total` | `partition` | the same. Alarm on any value above zero |
+| `notify_build_info` | `version`, `goversion` | every process, at start; always `1`. The startup log carries the same two |
 | `notify_idempotency_mismatch_total` | `realm` | whoever takes a call: a replayed key that says something else ([D68](../specs/001-notification-core/design-decisions.md#d68)). Any sustained value is a producer reusing keys |
 | `notify_db_oldest_xmin_age_seconds`, `notify_db_checkpoints_requested` | | the replica that holds the `preflight` lease |
 | `notify_http_requests_total`, `notify_http_request_duration_seconds` | `route`, `method`, `code` | the REST surface |

@@ -9,12 +9,13 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime"
 	"syscall"
 	_ "time/tzdata" // zone names are validated against the database, and a minimal image has none
 )
 
 func main() {
-	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	log := newLogger(os.Stdout, os.Getenv)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	// Once the first signal has begun the stop, the next one ends the process at once.
 	context.AfterFunc(ctx, stop)
@@ -25,6 +26,7 @@ func main() {
 
 // serve runs the service until ctx ends.
 func serve(ctx context.Context, getenv func(string) string, log *slog.Logger) int {
+	log.Info("notifyd is starting", "version", version(), "go", runtime.Version())
 	cfg, err := LoadConfig(getenv)
 	if err != nil {
 		log.Error("the configuration is not usable", "error", err.Error())

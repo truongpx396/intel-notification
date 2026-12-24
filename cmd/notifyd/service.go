@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/smtp"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -219,6 +220,7 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (*Service, error) 
 	if cfg.MetricsAddr != "" {
 		series := prometheus.New()
 		metrics = series
+		series.Gauge(domain.MetricBuildInfo, 1, map[string]string{domain.LabelVersion: version(), domain.LabelGoVersion: runtime.Version()})
 		if err := s.serveMetrics(ctx, series.Handler()); err != nil {
 			return nil, err
 		}

@@ -10,7 +10,10 @@ WORKDIR /src
 COPY go.* ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/notifyd ./cmd/notifyd
+# The release this image is, for the startup log and notify_build_info: docker build --build-arg VERSION=v1.2.3.
+# Without it the Go command names the build from the checkout's tag or commit.
+ARG VERSION=""
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.linkedVersion=${VERSION}" -o /out/notifyd ./cmd/notifyd
 
 FROM gcr.io/distroless/static-debian13:nonroot
 WORKDIR /
