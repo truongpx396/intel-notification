@@ -422,5 +422,9 @@ func transportDetail(err error, host string) string {
 	return fmt.Sprintf("POST to %s failed: %v", host, err)
 }
 
-// Close is a stub.
-func (c *Channel) Close() error { return nil }
+// Close lets go of the connections kept for later sends, for a channel that is being replaced. A send in
+// progress finishes on its own.
+func (c *Channel) Close() error {
+	c.client.CloseIdleConnections()
+	return nil
+}

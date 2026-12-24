@@ -1864,6 +1864,11 @@ by restoring the stub (`retire-stub`), because the tests were written while Dock
 | 2026-12-24 | R-11 | One fetch runs at a time | a fetch starts beside one in progress | Killed by `TestColdUsesFetchOnce` | `keys_test.go: 16 fetches for 16 simultaneous first uses, want 1` |
 | 2026-12-24 | R-11 | A first use joins a fetch already running | a throttled first use does not wait | Killed by `TestColdUsesFetchOnce` | `keys_test.go: the keys of realm "alpha" are not available` |
 | 2026-12-24 | R-11 | An unknown key id waits for the fetch in progress | a refetch beside a running fetch is throttled | Killed by `TestManyRequestsAtOnceAfterAKeyIsRotatedInPlaceAreAllFollowed` | `tokens_test.go: 9 of 32 simultaneous requests with tokens signed by the host's new key were refused` |
+| 2026-12-24 | R-12 | A reload keeps the channel of an unchanged row | the last reload's channels are not looked up | Killed by `TestAReloadBuildsOnlyWhatChangedAndClosesWhatItDropped` | `providers_test.go: 4 channels built over two reloads of two unchanged rows, want 2` |
+| 2026-12-24 | R-12 | A channel nothing uses any more is closed | it is dropped unclosed | Killed by `TestAReloadBuildsOnlyWhatChangedAndClosesWhatItDropped` | `providers_test.go: a changed config: 3 built, the old one closed 0 times` |
+| 2026-12-24 | R-12 | A channel in use is not closed | every channel is closed after a reload | Killed by `TestAReloadBuildsOnlyWhatChangedAndClosesWhatItDropped` | `providers_test.go: a changed config: ... the old one closed ... times` |
+| 2026-12-24 | R-12 | A rotated credential builds a new channel | the credential is left out of the fingerprint | Killed by `TestAReloadBuildsOnlyWhatChangedAndClosesWhatItDropped` | `providers_test.go: a rotated credential: 3 built, the old one closed 0 times, want 4 and 1` |
+| 2026-12-24 | R-12 | A replaced webhook channel lets go of its connections | `Close` does nothing | Killed by `TestCloseDropsTheConnectionsTheChannelKept` | `webhook_test.go: 1 connections after Close and a third send, want 2` |
 
 **Stage 11 (T048–T052), how the rows above were made.** Each row was run: the change was made to the committed file, the
 named suite run, the failure read, and the file restored. A row marked **SURVIVED** is a gap that was found and closed (and has a

@@ -13,8 +13,11 @@ package providers
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strings"
@@ -57,6 +60,9 @@ type Manager struct {
 	store     ports.ProviderStore
 	secrets   ports.SecretResolver
 	factories map[string]Factory
+
+	reloading sync.Mutex                          // one Reload at a time: built is its alone
+	built     map[[sha256.Size]byte]ports.Channel // by fingerprint: what the last Reload used
 
 	mu      sync.RWMutex
 	fixed   map[domain.ChannelKind]ports.Channel // not a provider's: the in-app nudge
@@ -163,7 +169,13 @@ func (r *router) Deliver(ctx context.Context, d domain.Delivery) (domain.Deliver
 // delivery meets the old configuration or the new one and never a half of each. A row whose provider
 // cannot be built is reported and left out; a read that fails leaves the configuration as it was and is
 // returned, so a database that blinks does not stop a running service delivering.
+//
+// A channel is built only when its row's settings or its credential changed: an unchanged one is kept,
+// with the connections it holds. One that nothing uses any more is closed, if it is an io.Closer, which a
+// channel implements to let go of what it keeps and not to stop a delivery in progress.
 func (m *Manager) Reload(ctx context.Context) error {
+	m.reloading.Lock()
+	defer m.reloading.Unlock()
 	rows, err := m.store.Providers(ctx)
 	if err != nil {
 		return fmt.Errorf("providers: read the provider rows: %w", err)
@@ -178,10 +190,11 @@ func (m *Manager) Reload(ctx context.Context) error {
 		report  = make([]Status, 0, len(rows))
 		chains  = map[domain.ChannelKind]map[scopeKey]*chain{}
 		members = map[domain.ChannelKind][]ports.Channel{}
+		used    = map[[sha256.Size]byte]ports.Channel{}
 	)
 	for _, row := range rows {
 		status := Status{Realm: row.Realm, Tenant: row.Tenant, Channel: row.Channel, Provider: row.Provider, SecretRef: row.SecretRef}
-		ch, reason := m.build(ctx, row)
+		ch, reason := m.build(ctx, row, used)
 		if ch == nil {
 			status.Reason = reason
 			report = append(report, status)
@@ -210,13 +223,22 @@ func (m *Manager) Reload(ctx context.Context) error {
 	m.mu.Lock()
 	m.routers, m.report = routers, report
 	m.mu.Unlock()
+	// After the swap: nothing new is sent down a channel that is closed.
+	for print, ch := range m.built {
+		if _, kept := used[print]; !kept {
+			if closer, ok := ch.(io.Closer); ok {
+				_ = closer.Close()
+			}
+		}
+	}
+	m.built = used
 	return nil
 }
 
-// build makes one row's channel, or says why not. It never returns the credential, and a factory that
-// panics (a constructor that refuses a wiring mistake by panicking) is a provider that is unavailable
-// and not a service that is down.
-func (m *Manager) build(ctx context.Context, row domain.ChannelProvider) (ports.Channel, string) {
+// build makes one row's channel, or says why not, and adds it to used. It never returns the credential,
+// and a factory that panics (a constructor that refuses a wiring mistake by panicking) is a provider that
+// is unavailable and not a service that is down.
+func (m *Manager) build(ctx context.Context, row domain.ChannelProvider, used map[[sha256.Size]byte]ports.Channel) (ports.Channel, string) {
 	factory, ok := m.factories[row.Provider]
 	if !ok {
 		return nil, fmt.Sprintf("no provider named %q is built into this service", row.Provider)
@@ -229,6 +251,17 @@ func (m *Manager) build(ctx context.Context, row domain.ChannelProvider) (ports.
 		}
 	}
 	spec := Spec{Realm: row.Realm, Tenant: row.Tenant, Channel: row.Channel, Provider: row.Provider, Config: maps.Clone(row.Config), Secret: secret}
+	print, err := fingerprint(spec)
+	if err != nil {
+		return nil, fmt.Sprintf("the provider's settings could not be read: %s", redact(err.Error(), secret))
+	}
+	if ch, ok := used[print]; ok {
+		return ch, ""
+	}
+	if ch, ok := m.built[print]; ok {
+		used[print] = ch
+		return ch, ""
+	}
 	ch, err := construct(factory, spec)
 	if err != nil {
 		return nil, fmt.Sprintf("the provider could not be built: %s", redact(err.Error(), secret))
@@ -236,7 +269,18 @@ func (m *Manager) build(ctx context.Context, row domain.ChannelProvider) (ports.
 	if ch.Kind() != row.Channel {
 		return nil, fmt.Sprintf("the provider builds a channel of kind %q, but the row is for %q", ch.Kind(), row.Channel)
 	}
+	used[print] = ch
 	return ch, ""
+}
+
+// fingerprint names what a channel is built from: the Spec a factory is handed, credential included. Only
+// the hash is kept, so a credential lives no longer than the channel that uses it.
+func fingerprint(s Spec) ([sha256.Size]byte, error) {
+	encoded, err := json.Marshal(s) // a map's keys are written sorted
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return sha256.Sum256(encoded), nil
 }
 
 // construct runs a factory and turns its panic into an error.

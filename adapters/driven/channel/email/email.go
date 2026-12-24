@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"net/mail"
 	"strings"
 	"time"
@@ -122,6 +123,15 @@ func WithFooter(f func(link string) string) Option {
 func defaultFooter(link string) string {
 	return "\n<hr>\n<p style=\"color:#666;font-size:12px\">You are receiving this email because of your " +
 		"notification settings. <a href=\"" + html.EscapeString(link) + "\">Unsubscribe</a> from this kind of notification.</p>\n"
+}
+
+// Close releases what the mailer keeps, when it keeps anything: a Mailer that implements io.Closer is
+// closed. The channel is being replaced; a send in progress finishes on its own.
+func (c *Channel) Close() error {
+	if closer, ok := c.mailer.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
 }
 
 // New returns the email channel. A missing port is a wiring mistake and panics,
