@@ -900,7 +900,9 @@ type Waker interface{ Wake() }
 
 // WakeSource is the optional LISTEN end of D22: Listen returns a channel signalled after work was
 // committed elsewhere, coalesced, and closed when ctx ends or the connection is lost. It is a latency
-// optimisation: the dispatcher polls on if it fails. Used only with Config.ListenNotify.
+// optimisation: a dispatcher that cannot listen, or that loses the session, polls on and calls Listen
+// again with a wait that doubles up to 30 s, reporting each loss once (D22). Used only with
+// Config.ListenNotify.
 type WakeSource interface {
 	Listen(ctx context.Context) (<-chan struct{}, error)
 }

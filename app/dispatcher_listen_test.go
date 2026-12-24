@@ -8,6 +8,9 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/truongpx396/intel-notification/domain"
+	"github.com/truongpx396/intel-notification/internal/notifytest"
 )
 
 // flakySource is a ports.WakeSource whose session a test can drop and refuse to open again.
@@ -169,5 +172,34 @@ func TestAListenerThatCannotStartIsAskedForAgain(t *testing.T) {
 			t.Errorf("handler saw %v, want one report for one outage", errs)
 		}
 		_ = stop()
+	})
+}
+
+// The session ends with Run however Run ends, a worker's death included: a connection left listening
+// is one nobody will read again.
+func TestTheListeningSessionEndsWhenAWorkerDies(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newLoopFx(t)
+		f.cfg.ListenNotify = true
+		src := &listenSource{ch: make(chan struct{})}
+		f.deps.Listener = src
+		injector := notifytest.NewInjector()
+		injector.PanicAt(domain.StepClaim)
+		f.deps.Steps = injector
+		f.q.script = func(pass int, shard domain.Shard) ([]domain.Claim, error) {
+			if pass == 0 && shard == 0 {
+				return []domain.Claim{expiredClaim("a", f.clock)}, nil
+			}
+			return nil, nil
+		}
+		d := f.build()
+
+		if crash := notifytest.Survive(func() { _ = d.Run(t.Context()) }); crash == nil {
+			t.Fatal("Run returned, want the worker's death raised in it")
+		}
+		if src.ctx.Err() == nil {
+			t.Error("the session's context is still live after Run ended")
+		}
 	})
 }

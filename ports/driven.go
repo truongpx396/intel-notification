@@ -556,7 +556,8 @@ type Waker interface {
 
 // WakeSource is the optional LISTEN end of D22: it signals when another session
 // committed work. It is a latency optimisation over polling and never the
-// guarantee, so it may fail, and a dispatcher that loses it polls alone.
+// guarantee, so it may fail, and a dispatcher that loses it polls alone until it
+// can listen again.
 type WakeSource interface {
 	// Listen returns a channel that receives a value after work was committed
 	// somewhere. Signals coalesce: one value may stand for many commits. The channel

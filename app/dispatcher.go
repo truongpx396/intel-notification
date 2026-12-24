@@ -29,6 +29,11 @@ const (
 	// maxRecordMargin is the most of a lease kept back from the send for recording its
 	// outcome while the lease is still held.
 	maxRecordMargin = 30 * time.Second
+
+	// The wait before a lost listener is asked for again doubles from listenRetryFloor to
+	// listenRetryCeiling. A session that held for the ceiling starts it over.
+	listenRetryFloor   = 100 * time.Millisecond
+	listenRetryCeiling = 30 * time.Second
 )
 
 // sendBudget is how long a claim's work, its send included, may take: the lease less a
@@ -157,21 +162,17 @@ func (d *Dispatcher) Wake() {
 // asked for, since more is waiting; the floor after a pass that found some; and, after
 // one that found nothing, a wait that doubles from the floor up to Config.PollInterval.
 // A wake, or a signal from the listener, ends the wait at once and starts the doubling
-// again. A pass is one claim per shard, so a shard with a deep backlog does not hold the
+// again. A listener that is lost is asked for again, and the dispatcher polls until it
+// listens. A pass is one claim per shard, so a shard with a deep backlog does not hold the
 // others back. A write that fails makes the pass count as idle, so a database that
 // cannot record is not drained into leases.
 //
 // Run is one claimer. More throughput is more workers, or more processes: claims are
 // SKIP LOCKED leases, so any number may run side by side (D19).
 func (d *Dispatcher) Run(ctx context.Context) error {
-	var signals <-chan struct{}
 	if d.cfg.ListenNotify {
-		ch, err := d.listener.Listen(ctx)
-		if err != nil {
-			d.report(fmt.Errorf("listen for commits: %w; polling alone", err))
-		} else {
-			signals = ch
-		}
+		stopListening := d.listenForCommits(ctx)
+		defer stopListening()
 	}
 
 	pool := newWorkers(d.cfg.DispatchConcurrency, d.report)
@@ -204,34 +205,88 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 		}
 
 		timer := time.NewTimer(wait)
-	waiting:
-		for {
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return nil
-			case <-pool.broken:
-				timer.Stop()
-				return nil
-			case <-timer.C:
-				break waiting
-			case <-d.wake:
-				interval = floor
-				timer.Stop()
-				break waiting
-			case _, open := <-signals:
-				if !open {
-					signals = nil // a nil channel is never ready: no spinning on a closed one
-					d.report(errors.New("the listener for commits has ended; polling alone"))
-					continue waiting
-				}
-				interval = floor
-				timer.Stop()
-				break waiting
-			}
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-pool.broken:
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		case <-d.wake:
+			interval = floor
+			timer.Stop()
 		}
 	}
 	return nil
+}
+
+// listenForCommits wakes the dispatcher whenever another session committed work (D22),
+// until the returned function is called or ctx ends. The first session is open before it
+// returns, so a commit made after the first pass began is heard. One that cannot be had is
+// reported here, and asked for again like one that was lost.
+func (d *Dispatcher) listenForCommits(ctx context.Context) (stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	signals, err := d.listener.Listen(ctx)
+	if err != nil {
+		signals = nil
+		d.report(fmt.Errorf("listen for commits: %w; polling alone until it can", err))
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.keepListening(ctx, signals)
+	}()
+	return func() { cancel(); <-done }
+}
+
+// keepListening forwards the session's signals as wakes and, when there is no session,
+// asks for one with a growing wait. A loss is reported once: the tries that follow it say
+// nothing. signals is nil when there is no session.
+func (d *Dispatcher) keepListening(ctx context.Context, signals <-chan struct{}) {
+	wait := listenRetryFloor
+	for ctx.Err() == nil {
+		if signals != nil {
+			opened := time.Now()
+			d.forwardWakes(ctx, signals)
+			signals = nil
+			if ctx.Err() != nil {
+				return
+			}
+			d.report(errors.New("the listener for commits has ended; polling alone until it can listen again"))
+			if time.Since(opened) >= listenRetryCeiling {
+				wait = listenRetryFloor
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		wait = min(2*wait, listenRetryCeiling)
+
+		ch, err := d.listener.Listen(ctx)
+		if err == nil {
+			signals = ch
+			d.Wake() // for what was committed while nothing listened
+		}
+	}
+}
+
+// forwardWakes wakes the dispatcher for each signal, until the session ends or ctx does.
+func (d *Dispatcher) forwardWakes(ctx context.Context, signals <-chan struct{}) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, open := <-signals:
+			if !open {
+				return
+			}
+			d.Wake()
+		}
+	}
 }
 
 // pass claims once from every shard, starting at a random one so that workers started

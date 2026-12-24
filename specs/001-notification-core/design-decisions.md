@@ -548,7 +548,10 @@ keep fresh ones).
 - The dispatcher **polls** each shard adaptively: immediately again after a full batch, backing off to
   `PollInterval` (default 500 ms) when a shard is empty. When `Notify` commits in a process that also
   runs a dispatcher, it wakes that dispatcher in memory.
-- A transactional `NOTIFY` wakeup is optional (`ListenNotify`, off by default).
+- A transactional `NOTIFY` wakeup is optional (`ListenNotify`, off by default). A listening session that
+  cannot be had, or that is lost, is asked for again with a wait that doubles from 100 ms to 30 s, and the
+  loss is reported once; a session that held for 30 s starts the wait over. Without that, one connection
+  blip leaves the process polling for the rest of its life, and nothing says so again.
 - Scheduled work — retention, digest flush, idempotency expiry, quota rollover — is single-owner through
   row leases in `notify_job_leases`, not through a broker tick.
 
