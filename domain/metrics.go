@@ -25,6 +25,10 @@ const (
 	// partition.
 	MetricPartitionUnscoped = "notify.partition.unscoped"
 
+	// MetricBuildInfo is a gauge that is always 1: its labels say what is running. Labels: version,
+	// goversion.
+	MetricBuildInfo = "notify.build.info"
+
 	// MetricIdemMismatch counts a replay whose content differs from what its key was
 	// accepted for: a producer is reusing a key, and what it sent will not be
 	// delivered (D68). Label: realm, never the topic, which a pre-check hit does not validate.

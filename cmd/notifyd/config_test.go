@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"log/slog"
 	"maps"
 	"strings"
 	"testing"
@@ -341,6 +342,35 @@ func TestTheOwnerDSNIsOptional(t *testing.T) {
 			}
 			if cfg.OwnerDSN != tc.want {
 				t.Errorf("OwnerDSN = %q, want %q", cfg.OwnerDSN, tc.want)
+			}
+		})
+	}
+}
+
+// R-32: NOTIFY_LOG_LEVEL is read, info without it, and anything that is not a level is refused with the rest.
+func TestTheLogLevelIsConfigurable(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		set  string
+		want slog.Level
+		bad  bool
+	}{
+		"unset":       {"", slog.LevelInfo, false},
+		"debug":       {"debug", slog.LevelDebug, false},
+		"warn":        {"Warn", slog.LevelWarn, false},
+		"error":       {"error", slog.LevelError, false},
+		"not a level": {"loud", slog.LevelInfo, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			kv := good()
+			kv["NOTIFY_LOG_LEVEL"] = tc.set
+			c, err := LoadConfig(env(kv))
+			switch {
+			case tc.bad && (err == nil || !strings.Contains(err.Error(), "NOTIFY_LOG_LEVEL")):
+				t.Fatalf("err = %v, want NOTIFY_LOG_LEVEL refused", err)
+			case !tc.bad && (err != nil || c.LogLevel != tc.want):
+				t.Fatalf("LogLevel = %v, %v, want %v", c.LogLevel, err, tc.want)
 			}
 		})
 	}

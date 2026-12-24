@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,6 +20,9 @@ import (
 // where its tokens are verified, which providers' credentials it may read, and where it listens.
 // Provider credentials are never here: channel_providers rows reference them (D31).
 type Config struct {
+	// LogLevel is the least severe thing the service logs.
+	LogLevel slog.Level
+
 	Engine notify.Config
 
 	// OwnerDSN, when set, is how the role that owns the schema connects. Only partitions are created and

@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1417,6 +1418,17 @@ func TestAReusedKeyIsSaidToTheProducerAndScrapedFromMetrics(t *testing.T) {
 	}
 	code, body := httpGet(t, "http://"+w.svc.MetricsAddr()+"/metrics")
 	if want := `notify_idempotency_mismatch_total{realm="local"} 1`; code != http.StatusOK || !strings.Contains(body, want) {
+		t.Errorf("/metrics = %d with no %q", code, want)
+	}
+}
+
+// R-32. A scraper can tell which build answers it.
+func TestTheServiceSaysWhichBuildItIsInMetrics(t *testing.T) {
+	t.Parallel()
+	w := startService(t, false)
+	code, body := httpGet(t, "http://"+w.svc.MetricsAddr()+"/metrics")
+	want := `notify_build_info{goversion="` + runtime.Version() + `",version="` + version() + `"} 1`
+	if code != http.StatusOK || !strings.Contains(body, want) {
 		t.Errorf("/metrics = %d with no %q", code, want)
 	}
 }
