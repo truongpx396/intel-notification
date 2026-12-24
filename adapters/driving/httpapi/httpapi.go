@@ -76,6 +76,10 @@ func WithErrorHandler(h func(error)) Option { return func(s *server) { s.onError
 // WithPreferencesURL is where an expired unsubscribe link sends a recipient: the host's settings page.
 func WithPreferencesURL(url string) Option { return func(s *server) { s.prefsURL = url } }
 
+// WithMetrics counts each request on m and times it, under its route, method and code
+// (domain.MetricHTTPRequests, domain.MetricHTTPDuration).
+func WithMetrics(m ports.Metrics) Option { return func(s *server) { s.metrics = m } }
+
 // WithHeartbeat is how often an idle stream sends a comment, so a proxy that closes silent connections
 // does not close it. The default is 25 seconds.
 func WithHeartbeat(d time.Duration) Option { return func(s *server) { s.heartbeat = d } }
@@ -85,6 +89,7 @@ type server struct {
 	onError   func(error)
 	prefsURL  string
 	heartbeat time.Duration
+	metrics   ports.Metrics // nil: nothing is counted
 }
 
 const (
@@ -153,7 +158,7 @@ func New(d Deps, opts ...Option) (http.Handler, error) {
 	}
 	mux.HandleFunc("GET /healthz", s.healthz)
 	mux.HandleFunc("GET /readyz", s.readyz)
-	return mux, nil
+	return s.observe(mux), nil
 }
 
 // recipient runs h as the session's identity, or answers 401 with an empty body. The identity is what
@@ -286,6 +291,3 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	}
 	return true
 }
-
-// WithMetrics counts and times each request on m.
-func WithMetrics(ports.Metrics) Option { return func(*server) {} }
