@@ -38,6 +38,7 @@ import (
 	"github.com/truongpx396/intel-notification/internal/notifytest"
 	"github.com/truongpx396/intel-notification/internal/pgtest"
 	"github.com/truongpx396/intel-notification/internal/redistest"
+	"github.com/truongpx396/intel-notification/migrations"
 )
 
 // T049a, T051, NS-011. The service as a process: Build against a real PostgreSQL as its table owner and a
@@ -1007,5 +1008,81 @@ func TestGRPCHealthNeedsNoCredentialsAndTurnsNotServingAtShutdown(t *testing.T) 
 		w.done <- err // the cleanup reads it too
 	case <-time.After(30 * time.Second):
 		t.Fatal("the service did not stop")
+	}
+}
+
+// R-17. A binary and a database that do not agree about the schema do not run together: missing tables and
+// policies are not found when a request is, and one that was changed under a recorded version is another
+// schema. A database ahead of the binary is refused too, unless the operator says to start anyway, which is
+// how a binary is rolled back after a migration.
+func TestTheServiceRefusesASchemaThatIsNotItsOwn(t *testing.T) {
+	t.Parallel()
+	redisOpt := redistest.New(t).Client.Options()
+	cases := []struct {
+		name, tamper string
+		allowNewer   bool
+		want         error
+	}{
+		{"its own", `SELECT 1`, false, nil},
+		{"behind", `DELETE FROM notify_schema_migrations WHERE version = 3`, false, migrations.ErrBehind},
+		{"behind, newer allowed", `DELETE FROM notify_schema_migrations WHERE version = 3`, true, migrations.ErrBehind},
+		{"changed, newer allowed", `UPDATE notify_schema_migrations SET checksum = 'x' WHERE version = 1`, true, migrations.ErrChanged},
+		{"ahead", `INSERT INTO notify_schema_migrations (version, name, checksum) VALUES (999, '0999_x.sql', 'x')`, false, migrations.ErrAhead},
+		{"ahead, newer allowed", `INSERT INTO notify_schema_migrations (version, name, checksum) VALUES (999, '0999_x.sql', 'x')`, true, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			db := pgtest.New(t)
+			if _, err := db.Admin.Exec(t.Context(), tc.tamper); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(func(k string) string {
+				return map[string]string{
+					"NOTIFY_PG_DSN": dsnOf(db.Owner), "NOTIFY_REDIS_URL": fmt.Sprintf("redis://%s/%d", redisOpt.Addr, redisOpt.DB),
+					"NOTIFY_REALM_BINDINGS": "p=local", "NOTIFY_RECIPIENT_JWKS": "local=https://host.example.test/jwks.json",
+					"NOTIFY_HTTP_ADDR": "127.0.0.1:0", "NOTIFY_GRPC_ADDR": "127.0.0.1:0", "NOTIFY_METRICS_ADDR": "off",
+					"NOTIFY_ALLOW_NEWER_SCHEMA": strconv.FormatBool(tc.allowNewer),
+				}[k]
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc, err := Build(t.Context(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			if svc != nil {
+				svc.Close()
+			}
+			if !errors.Is(err, tc.want) {
+				t.Errorf("Build = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+// `notifyd migrate` brings an empty database to the schema, with the database's address and nothing else
+// configured; anything else on the command line is refused before anything is touched.
+func TestTheMigrateCommandBuildsTheSchema(t *testing.T) {
+	t.Parallel()
+	db := pgtest.NewBare(t)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	env := func(dsn string) func(string) string {
+		return func(k string) string { return map[string]string{"NOTIFY_PG_DSN": dsn}[k] }
+	}
+	if code := run(t.Context(), []string{"nonsense"}, env(dsnOf(db.Owner)), log); code != 2 {
+		t.Errorf("an unknown command exits %d, want 2", code)
+	}
+	if code := run(t.Context(), []string{"migrate"}, env(""), log); code != 2 {
+		t.Errorf("migrate with no database exits %d, want 2", code)
+	}
+	if err := migrations.Check(t.Context(), db.Owner); !errors.Is(err, migrations.ErrBehind) {
+		t.Fatalf("Check before = %v, want nothing applied by the refusals", err)
+	}
+	for range 2 {
+		if code := run(t.Context(), []string{"migrate"}, env(dsnOf(db.Owner)), log); code != 0 {
+			t.Fatalf("migrate exits %d, want 0", code)
+		}
+	}
+	if err := migrations.Check(t.Context(), db.Owner); err != nil {
+		t.Errorf("Check after = %v, want the schema", err)
 	}
 }

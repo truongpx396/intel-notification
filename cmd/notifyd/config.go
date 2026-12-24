@@ -63,6 +63,8 @@ type Config struct {
 	// AllowPrivilegedRole lets the service run as a role that bypasses row-level security. It exists for a
 	// throwaway development database and nothing else: with it, tenant isolation is not held.
 	AllowPrivilegedRole bool
+	// AllowNewerSchema is a stub.
+	AllowNewerSchema bool
 }
 
 // RealmRef is a reference to a secret that belongs to one realm: a bearer token accepted on /admin routes, or
