@@ -80,6 +80,10 @@ func WithPreferencesURL(url string) Option { return func(s *server) { s.prefsURL
 // (domain.MetricHTTPRequests, domain.MetricHTTPDuration).
 func WithMetrics(m ports.Metrics) Option { return func(s *server) { s.metrics = m } }
 
+// WithStreamsUntil ends every live stream once ctx ends, so a server shutting down is not held open by them;
+// a client reconnects, to another replica. Nothing else is cancelled: ordinary requests finish.
+func WithStreamsUntil(ctx context.Context) Option { return func(s *server) { s.streams = ctx.Done() } }
+
 // WithHeartbeat is how often an idle stream sends a comment, so a proxy that closes silent connections
 // does not close it. The default is 25 seconds.
 func WithHeartbeat(d time.Duration) Option { return func(s *server) { s.heartbeat = d } }
@@ -89,7 +93,8 @@ type server struct {
 	onError   func(error)
 	prefsURL  string
 	heartbeat time.Duration
-	metrics   ports.Metrics // nil: nothing is counted
+	metrics   ports.Metrics   // nil: nothing is counted
+	streams   <-chan struct{} // closed when live streams are to end; nil: never
 }
 
 const (
@@ -291,6 +296,3 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	}
 	return true
 }
-
-// WithStreamsUntil ends every live stream once ctx ends.
-func WithStreamsUntil(context.Context) Option { return func(*server) {} }

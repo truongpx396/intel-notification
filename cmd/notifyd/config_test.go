@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -223,6 +224,37 @@ func TestTheMetricsListenerIsConfigurable(t *testing.T) {
 			c, err := LoadConfig(env(kv))
 			if err != nil || c.MetricsAddr != tc.want {
 				t.Fatalf("MetricsAddr = %q, %v, want %q", c.MetricsAddr, err, tc.want)
+			}
+		})
+	}
+}
+
+// R-03: the shutdown grace defaults to the lease, which every send finishes within, and is positive.
+func TestTheShutdownGraceDefaultsToTheLease(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		set  map[string]string
+		want time.Duration
+		bad  bool
+	}{
+		"unset":           {nil, 5 * time.Minute, false},
+		"follows a lease": {map[string]string{"NOTIFY_CLAIM_LEASE": "2m"}, 2 * time.Minute, false},
+		"set":             {map[string]string{"NOTIFY_SHUTDOWN_GRACE": "20s"}, 20 * time.Second, false},
+		"zero is refused": {map[string]string{"NOTIFY_SHUTDOWN_GRACE": "0s"}, 0, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			kv := good()
+			maps.Copy(kv, tc.set)
+			c, err := LoadConfig(env(kv))
+			if tc.bad {
+				if err == nil || !strings.Contains(err.Error(), "NOTIFY_SHUTDOWN_GRACE") {
+					t.Fatalf("err = %v, want NOTIFY_SHUTDOWN_GRACE refused", err)
+				}
+				return
+			}
+			if err != nil || c.ShutdownGrace != tc.want {
+				t.Fatalf("ShutdownGrace = %v, %v, want %v", c.ShutdownGrace, err, tc.want)
 			}
 		})
 	}

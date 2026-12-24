@@ -294,11 +294,14 @@ func (d *Dispatcher) Drain(ctx context.Context, shard domain.Shard, max int) (in
 	return handled, errors.Join(errs...)
 }
 
-// handle runs one claim through the nine steps, its work bounded by deadline. It returns
-// an error only for a write that failed, which leaves the claim to lapse; a lost lease, a
-// retry and every ending are outcomes, not errors.
+// handle runs one claim through the nine steps, its work bounded by deadline and not
+// cancelled by the worker's own context: a shutdown stops the claiming of more, and a send
+// already made or about to be made finishes and is recorded, because cutting it off could
+// not take back what the provider may already have received. It returns an error only for a
+// write that failed, which leaves the claim to lapse; a lost lease, a retry and every
+// ending are outcomes, not errors.
 func (d *Dispatcher) handle(ctx context.Context, topics *topicCache, c domain.Claim, deadline time.Time) error {
-	ctx, cancel := context.WithTimeout(ctx, deadline.Sub(d.clock.Now()))
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deadline.Sub(d.clock.Now()))
 	defer cancel()
 	e := c.Entry
 	d.reach(ctx, domain.StepClaim)

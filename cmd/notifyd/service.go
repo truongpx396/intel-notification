@@ -465,7 +465,9 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, channels ports
 		return err
 	}
 	httpDeps.Webhooks = webhooks
-	handler, err := httpapi.New(httpDeps, httpapi.WithErrorHandler(fault("http")), httpapi.WithMetrics(metrics))
+	streams, endStreams := context.WithCancel(context.Background())
+	s.closers = append(s.closers, endStreams)
+	handler, err := httpapi.New(httpDeps, httpapi.WithErrorHandler(fault("http")), httpapi.WithMetrics(metrics), httpapi.WithStreamsUntil(streams))
 	if err != nil {
 		return fmt.Errorf("build the REST surface: %w", err)
 	}
@@ -475,6 +477,8 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, channels ports
 	}
 	s.closers = append(s.closers, func() { _ = s.httpLn.Close() })
 	s.httpSrv = &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
+	// A live stream never goes idle, so a shutdown ends them as it starts.
+	s.httpSrv.RegisterOnShutdown(endStreams)
 
 	// -- gRPC
 	principal := auth.FirstPrincipal(auth.MTLSPrincipal)
@@ -541,13 +545,19 @@ func (s *Service) grpcCredentials() (credentials.TransportCredentials, error) {
 	return credentials.NewTLS(conf), nil
 }
 
-// Run serves and works until ctx ends or a loop fails, then stops gracefully: the surfaces finish what they
-// are answering, and the loops finish the pass they are in. The first failure of any part ends all of them.
+// surfaceGrace is how long the surfaces get to finish what they are answering; a request is seconds, and a
+// client retries elsewhere.
+const surfaceGrace = 15 * time.Second
+
+// Run serves and works until ctx ends or a loop fails, then stops gracefully: the surfaces end their live
+// streams and finish what they are answering, and the loops finish the pass they are in, their sends
+// included, within NOTIFY_SHUTDOWN_GRACE. The first failure of any part ends all of them.
 func (s *Service) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var (
-		wg       sync.WaitGroup
+		loops    sync.WaitGroup // the workers, which finish their pass after ctx ends
+		serving  sync.WaitGroup // the listeners, which return when their server is stopped
 		mu       sync.Mutex
 		firstErr error
 	)
@@ -563,61 +573,75 @@ func (s *Service) Run(ctx context.Context) error {
 		cancel()
 	}
 	for _, l := range s.loops {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			fail(l.name, l.run(ctx))
-		}()
+		loops.Go(func() { fail(l.name, l.run(ctx)) })
 	}
 	if s.httpSrv != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		serving.Go(func() {
 			if err := s.httpSrv.Serve(s.httpLn); !errors.Is(err, http.ErrServerClosed) {
 				fail("http", err)
 			}
-		}()
+		})
 	}
 	if s.grpcSrv != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			fail("grpc", s.grpcSrv.Serve(s.grpcLn))
-		}()
+		serving.Go(func() { fail("grpc", s.grpcSrv.Serve(s.grpcLn)) })
 	}
 	if s.metricsSrv != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		serving.Go(func() {
 			if err := s.metricsSrv.Serve(s.metricsLn); !errors.Is(err, http.ErrServerClosed) {
 				fail("metrics", err)
 			}
-		}()
+		})
 	}
 
 	<-ctx.Done()
-	stopCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-	defer stop()
-	if s.httpSrv != nil {
-		_ = s.httpSrv.Shutdown(stopCtx)
-	}
-	if s.grpcSrv != nil {
-		done := make(chan struct{})
-		go func() { s.grpcSrv.GracefulStop(); close(done) }()
-		select {
-		case <-done:
-		case <-stopCtx.Done():
-			s.grpcSrv.Stop()
-		}
-	}
+	s.stop(context.WithoutCancel(ctx), &loops)
 	// The scraper's listener goes last, so the last counts of a shutdown can still be read.
 	if s.metricsSrv != nil {
 		_ = s.metricsSrv.Close()
 	}
-	wg.Wait()
+	serving.Wait()
 	mu.Lock()
 	defer mu.Unlock()
 	return firstErr
+}
+
+// stop shuts the surfaces down at once and side by side, so one cannot spend the other's time, and waits for
+// the loops to finish, all within the shutdown grace.
+func (s *Service) stop(ctx context.Context, loops *sync.WaitGroup) {
+	all, cancelAll := context.WithTimeout(ctx, s.cfg.ShutdownGrace)
+	defer cancelAll()
+	surfaces, cancelSurfaces := context.WithTimeout(all, surfaceGrace)
+	defer cancelSurfaces()
+	var stopping sync.WaitGroup
+	if s.httpSrv != nil {
+		stopping.Go(func() {
+			if err := s.httpSrv.Shutdown(surfaces); err != nil {
+				_ = s.httpSrv.Close()
+			}
+		})
+	}
+	if s.grpcSrv != nil {
+		stopping.Go(func() {
+			done := make(chan struct{})
+			go func() { s.grpcSrv.GracefulStop(); close(done) }()
+			select {
+			case <-done:
+			case <-surfaces.Done():
+				s.grpcSrv.Stop()
+			}
+		})
+	}
+	done := make(chan struct{})
+	go func() {
+		stopping.Wait()
+		loops.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-all.Done():
+		s.log.Warn("the shutdown grace ended with work in flight: it is redelivered after its lease", "grace", s.cfg.ShutdownGrace.String())
+	}
 }
 
 // Close releases what Build opened. It is safe to call twice.

@@ -22,6 +22,8 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Once the first signal has begun the stop, the next one ends the process at once.
+	context.AfterFunc(ctx, stop)
 
 	svc, err := Build(ctx, cfg, log)
 	if err != nil {

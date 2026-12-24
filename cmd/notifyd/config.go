@@ -57,6 +57,9 @@ type Config struct {
 	// and the jobs only). Any number of each is safe: claims are leased and fenced.
 	Role            string
 	ProviderRefresh time.Duration
+	// ShutdownGrace bounds a stop: what is still in flight after it is abandoned and redelivered after its
+	// lease. It defaults to ClaimLease, which every send finishes within.
+	ShutdownGrace time.Duration
 	// AllowPrivilegedRole lets the service run as a role that bypasses row-level security. It exists for a
 	// throwaway development database and nothing else: with it, tenant isolation is not held.
 	AllowPrivilegedRole bool
@@ -212,6 +215,14 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 
 	c.OperatorTokens = parseRealmRefs(str("NOTIFY_OPERATOR_TOKENS", ""), c.Bindings.Realms(), func(msg string) { bad("NOTIFY_OPERATOR_TOKENS", "%s", msg) })
 	c.ResendWebhookSecrets = parseRealmRefs(str("NOTIFY_RESEND_WEBHOOK_SECRETS", ""), c.Bindings.Realms(), func(msg string) { bad("NOTIFY_RESEND_WEBHOOK_SECRETS", "%s", msg) })
+	c.ShutdownGrace = e.ClaimLease
+	if c.ShutdownGrace == 0 {
+		c.ShutdownGrace = notify.Config{}.WithDefaults().ClaimLease
+	}
+	dur("NOTIFY_SHUTDOWN_GRACE", &c.ShutdownGrace)
+	if c.ShutdownGrace <= 0 {
+		bad("NOTIFY_SHUTDOWN_GRACE", "must be positive")
+	}
 	for _, pair := range splitList(str("NOTIFY_UNSUBSCRIBE_KEYS", "")) {
 		id, ref, ok := strings.Cut(pair, "=")
 		if !ok || strings.TrimSpace(id) == "" || strings.TrimSpace(ref) == "" {
