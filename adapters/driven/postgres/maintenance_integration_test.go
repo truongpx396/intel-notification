@@ -1208,8 +1208,7 @@ func TestPartitionsAreMadeAndDroppedAsTheOwner(t *testing.T) {
 	e.clock.Set(at)
 	id := ident("w1", "ada")
 	n := domain.Notification{Tenant: id.Tenant, Recipient: id.Recipient, Topic: "t", IdemKey: "k1", Title: "hi", Priority: domain.PriorityInfo}
-	plan := domain.DeliveryPlan{InboxVisible: true, Deliveries: []domain.PlannedDelivery{{Channel: "in_app"}}}
-	if _, err := serving.PersistAndEnqueue(ctx, nil, id, n, plan); err != nil {
+	if _, err := serving.PersistAndEnqueue(ctx, nil, id, n, planOf(0, immediate("in_app"))); err != nil {
 		t.Fatalf("a notification in a new month, as the application role = %v, want it written", err)
 	}
 	for _, table := range []string{"notifications_2031m03", "notification_deliveries_2031m03", "dead_letters_2031m03"} {

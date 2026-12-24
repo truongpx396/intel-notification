@@ -16,7 +16,7 @@ Four kinds of entry carry a tag:
 - **measured** comes from running the system rather than reading it: D38, and the amendments marked on
   D19 and D20. Each states what was run and what was not.
 - **built** comes from implementing a stage and finding the specification silent where the code had to
-  choose: D39–D64. Each names the test that holds the choice, so a later reader can tell what was
+  choose: D39–D65. Each names the test that holds the choice, so a later reader can tell what was
   decided from what merely happened.
 
 Every entry that claims a property names the test that asserts it: a schema test (`TEST n` in
@@ -1850,6 +1850,30 @@ Held by `TestAPageReadsEachPortOnceAndNotOncePerRecipient`, `TestAPagePlansEachR
 `TestAPageThatCannotReadItsPreferencesCommitsNothing`, `PreferenceStoreContract` (the fake and PostgreSQL),
 `TestABroadcastPageCostsAFewRoundTripsWhateverItHolds`, `TestReadingAPagesPreferencesCostsAFewRoundTrips`,
 `TestPendingBroadcastsTakeTurnsAPageAtATime` and `TestABroadcastWhosePageFailedWaitsBehindTheOthers`.
+
+## D65 — The role that serves is not the role that owns · *review*
+
+**Decision.** A deployment may give `notifyd` two connections: `NOTIFY_PG_DSN`, a role with `SELECT`, `INSERT`,
+`UPDATE` and `DELETE` by the owner's default privileges and nothing else, which serves every request and dispatch;
+and `NOTIFY_PG_OWNER_DSN`, the schema's owner, used only to create and drop partitions (`postgres.WithOwnerPool`)
+and by `notifyd migrate`. The owner's connection is checked at start: it must own the schema and must not bypass
+row-level security; an `api` process does not open it. A serving role that owns the schema, or can become the role
+that does, is warned about. One role alone keeps working.
+
+**Alternative.** One role, the owner, held to the policies by `FORCE` ([D17](#d17)). Or partition DDL behind
+`SECURITY DEFINER` functions, which would put the maintenance back into the database ([D37](#d37)).
+
+**What goes wrong without it.** `FORCE` holds an owner to a policy and lets the same owner remove it. One injected
+statement, `ALTER TABLE notifications NO FORCE ROW LEVEL SECURITY` or `DROP POLICY`, turns off isolation for every
+recipient of every tenant, and nothing fails: the queries that relied on it go on returning rows, now everyone's.
+
+**What it costs.** A second role and connection to set up, and a second pool in the workers. A process that holds
+both credentials is protected from what a statement can do, not from being taken over: keeping the owner's
+credential off the request path means running the API and the workers apart.
+
+Held by `verify-schema.sql` TEST 16, `TestPartitionsAreMadeAndDroppedAsTheOwner`,
+`TestTheServiceServesAsARoleThatDoesNotOwnTheSchema`, `TestTheServiceWarnsWhenTheServingRoleOwnsTheSchema`,
+`TestTheServiceChecksTheOwnersRole` and `TestTheMigrateCommandPrefersTheOwnersAddress`.
 
 ## Open decisions
 

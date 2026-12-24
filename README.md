@@ -226,7 +226,7 @@ docker compose -f deploy/docker-compose.yml up --build            # and notifyd,
 
 | Service | Port | Notes |
 |---|---|---|
-| PostgreSQL 16 | `5432` | database `notify`; the first boot creates the application role `notify_owner` ([`deploy/initdb`](deploy/initdb)), which the `migrate` service builds the schema as and which `notifyd` connects as (it refuses a role that bypasses row-level security) |
+| PostgreSQL 16 | `5432` | database `notify`; the first boot creates two roles ([`deploy/initdb`](deploy/initdb)): `notify_owner`, which the `migrate` service builds the schema as and `notifyd` makes partitions with, and `notify_app`, which `notifyd` serves as and which owns nothing ([security.md](docs/security.md#the-database-role)) |
 | Redis 7 | `6379` | `noeviction` on purpose: an evicted quota counter would silently raise a tenant's ceiling |
 | Mailpit | `8025` / `1025` | only with `--profile e2e`; captures outgoing mail for the Playwright suite |
 | `notifyd` | `8080` / `9090` | the service ([`cmd/notifyd`](cmd/notifyd)): REST and SSE on 8080, gRPC on 9090 (an internal network in production). Configured by the environment in [`.env.example`](.env.example) and [docs/configuration.md](docs/configuration.md) |
@@ -361,8 +361,8 @@ as the intended interface, but does not exist in code:
 > drops tables. The preflight's PostgreSQL reading is held on 16 and on 17, and its filter for vacuum's own workers is run
 > against rows made for it ([T040a](specs/001-notification-core/tasks.md)).
 
-Two suites prove these, both **as the table owner** — the role a worker actually uses, neither
-superuser nor BYPASSRLS:
+Two suites prove these, both **as the table owner** — neither superuser nor BYPASSRLS, and the role that only
+`FORCE` holds to the policies:
 
 - `make verify-schema` applies the migrations to a throwaway PostgreSQL 16 and asserts what the schema
   alone holds: constraints, forced row-level security, key spaces.
@@ -563,7 +563,7 @@ non-goals live in [ROADMAP.md](ROADMAP.md).
 | `make arch-lint` says `go-arch-lint not installed` | `go install github.com/fe3dback/go-arch-lint@v1.19.0` |
 | `make e2e-list` fails to typecheck | Use Node 24 (`e2e/.nvmrc`); the target runs `npm ci` first |
 | `make test-provider` skips or fails | It needs `NOTIFY_PROVIDER_RESEND_API_KEY` and spends a real provider's quota; it is not part of `ci` |
-| `notifyd` exits at start saying its database role bypasses row-level security | It must connect as the application role, not a superuser. The compose stack creates `notify_owner` on first boot of an empty volume; an old volume made before that needs `docker compose down -v` |
+| `notifyd` exits at start saying its database role bypasses row-level security | It must connect as the application role, not a superuser. The compose stack creates its roles on first boot of an empty volume; an old volume made before that needs `docker compose down -v` |
 | `migrate` fails saying the schema has no record, or is not this build's | A volume made before the migration runner, or from files since rewritten (before the first tag they are rewritten in place): `docker compose down -v` |
 | A new table fails `verify-schema` TEST 5 | A migration that adds a table holding `recipient_id` must be scoped by RLS or declared worker-only in `scripts/verify-schema.sql` |
 | `make lint` fails on `depguard` | A layer imported something it must not: adapters may not import `app`; `domain`, `ports` and `app` may not import pgx, go-redis, `net/http` or grpc; nothing imports `github.com/aisat/...`. See [.go-arch-lint.yml](.go-arch-lint.yml) |

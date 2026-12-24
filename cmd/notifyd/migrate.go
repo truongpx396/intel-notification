@@ -24,18 +24,24 @@ func run(ctx context.Context, args []string, getenv func(string) string, log *sl
 	return 2
 }
 
-// migrate applies the schema to the database NOTIFY_PG_DSN names, as the role it connects with, which then
-// owns it. It needs nothing else of the configuration, so it can run before the service can start.
+// migrate applies the schema to the database NOTIFY_PG_OWNER_DSN names, or NOTIFY_PG_DSN without it, as the
+// role it connects with, which then owns it (D65). It needs nothing else of the configuration, so it can run
+// before the service can start.
 func migrate(ctx context.Context, getenv func(string) string, log *slog.Logger) int {
-	dsn := strings.TrimSpace(getenv("NOTIFY_PG_DSN"))
+	setting := "NOTIFY_PG_OWNER_DSN"
+	dsn := strings.TrimSpace(getenv(setting))
 	if dsn == "" {
-		log.Error("NOTIFY_PG_DSN is required to migrate")
+		setting = "NOTIFY_PG_DSN"
+		dsn = strings.TrimSpace(getenv(setting))
+	}
+	if dsn == "" {
+		log.Error("NOTIFY_PG_OWNER_DSN or NOTIFY_PG_DSN is required to migrate")
 		return 2
 	}
 	// Read as a pool's, so the pool's own parameters in it are not sent to the server.
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
-		log.Error("NOTIFY_PG_DSN is not a connection string", "error", err.Error())
+		log.Error(setting+" is not a connection string", "error", err.Error())
 		return 2
 	}
 	conn, err := pgx.ConnectConfig(ctx, cfg.ConnConfig)

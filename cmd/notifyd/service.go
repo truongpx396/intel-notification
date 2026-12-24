@@ -122,11 +122,15 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (*Service, error) 
 	if err := pool.Ping(ctx); err != nil {
 		return nil, fmt.Errorf("no answer from PostgreSQL: %w", err)
 	}
-	if err := s.checkRole(ctx); err != nil {
+	role, err := s.checkRole(ctx, pool, "NOTIFY_PG_DSN")
+	if err != nil {
 		return nil, err
 	}
 	if err := s.checkSchema(ctx); err != nil {
 		return nil, err
+	}
+	if role.mayOwn && !role.privileged {
+		log.Warn("the database role owns the schema, or may become the role that does: it can switch row-level security off. Serve as a role that only reads and writes, and give NOTIFY_PG_OWNER_DSN for the partitions (docs/security.md)", "role", role.name)
 	}
 	redisOpt, err := goredis.ParseURL(cfg.Engine.RedisURL)
 	if err != nil {
@@ -142,6 +146,14 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (*Service, error) 
 	pgOpts := []postgres.Option{postgres.WithDefaultLocale(engine.DefaultLocale)}
 	if engine.ListenNotify {
 		pgOpts = append(pgOpts, postgres.WithNotify())
+	}
+	// Only the maintenance makes and drops partitions, and a process without it never holds the owner.
+	if cfg.OwnerDSN != "" && cfg.Role != "api" {
+		owner, err := s.ownerPool(ctx)
+		if err != nil {
+			return nil, err
+		}
+		pgOpts = append(pgOpts, postgres.WithOwnerPool(owner))
 	}
 	pg := postgres.NewAll(pool, pgOpts...)
 	var clock ports.Clock = systemClock{}
@@ -271,22 +283,51 @@ func (s *Service) serveMetrics(handler http.Handler) error {
 	return nil
 }
 
-// checkRole refuses a database role that skips row-level security.
-func (s *Service) checkRole(ctx context.Context) error {
-	var name string
-	var privileged bool
-	err := s.pool.QueryRow(ctx, `SELECT current_user::text, rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user`).Scan(&name, &privileged)
+// ownerPool connects NOTIFY_PG_OWNER_DSN, and refuses a role that could not make a partition: found here, and
+// not by the first notification of a month that is not there.
+func (s *Service) ownerPool(ctx context.Context) (*pgxpool.Pool, error) {
+	pool, err := pgxpool.New(ctx, s.cfg.OwnerDSN)
 	if err != nil {
-		return fmt.Errorf("read the database role: %w", err)
+		return nil, fmt.Errorf("NOTIFY_PG_OWNER_DSN: connect to PostgreSQL: %w", err)
+	}
+	s.closers = append(s.closers, pool.Close)
+	role, err := s.checkRole(ctx, pool, "NOTIFY_PG_OWNER_DSN")
+	if err != nil {
+		return nil, err
+	}
+	if !role.owns {
+		return nil, fmt.Errorf("NOTIFY_PG_OWNER_DSN connects as %q, which does not own the schema: connect as the role that ran `notifyd migrate`", role.name)
+	}
+	return pool, nil
+}
+
+// dbRole is what matters of the role a pool connects as.
+type dbRole struct {
+	name       string
+	privileged bool // a superuser, or one that bypasses row-level security
+	owns       bool // it has the privileges of the tables' owner
+	mayOwn     bool // it has them, or may take them on with SET ROLE
+}
+
+// checkRole reads the role of pool, the one setting names, and refuses one that skips row-level security.
+func (s *Service) checkRole(ctx context.Context, pool *pgxpool.Pool, setting string) (dbRole, error) {
+	var r dbRole
+	err := pool.QueryRow(ctx, `
+SELECT current_user::text, r.rolsuper OR r.rolbypassrls,
+       EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = to_regclass('notifications') AND pg_has_role(c.relowner, 'USAGE')),
+       EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = to_regclass('notifications') AND pg_has_role(c.relowner, 'MEMBER'))
+  FROM pg_roles r WHERE r.rolname = current_user`).Scan(&r.name, &r.privileged, &r.owns, &r.mayOwn)
+	if err != nil {
+		return r, fmt.Errorf("%s: read the database role: %w", setting, err)
 	}
 	switch {
-	case !privileged:
-		return nil
+	case !r.privileged:
+		return r, nil
 	case s.cfg.AllowPrivilegedRole:
-		s.log.Warn("the database role bypasses row-level security: tenant isolation is NOT held", "role", name)
-		return nil
+		s.log.Warn("the database role bypasses row-level security: tenant isolation is NOT held", "setting", setting, "role", r.name)
+		return r, nil
 	}
-	return fmt.Errorf("the database role %q is a superuser or bypasses row-level security, so the schema's tenant isolation would not hold: connect as the table owner (a role with neither), or set NOTIFY_ALLOW_PRIVILEGED_DB_ROLE for a throwaway development database", name)
+	return r, fmt.Errorf("%s: the database role %q is a superuser or bypasses row-level security, so the schema's tenant isolation would not hold: connect as a role with neither (docs/security.md), or set NOTIFY_ALLOW_PRIVILEGED_DB_ROLE for a throwaway development database", setting, r.name)
 }
 
 // checkSchema refuses a database whose schema is not the one this build carries (D61): a missing table or

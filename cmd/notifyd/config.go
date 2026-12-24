@@ -21,7 +21,9 @@ import (
 type Config struct {
 	Engine notify.Config
 
-	// OwnerDSN, when set, is how the role that owns the schema connects, for what only an owner may do.
+	// OwnerDSN, when set, is how the role that owns the schema connects. Only partitions are created and
+	// dropped with it (and `notifyd migrate` uses it), so that Engine.StoreDSN can name a role that reads and
+	// writes and owns nothing (D65).
 	OwnerDSN string
 
 	// HTTPAddr serves the recipient REST surface, the SSE relay, the operator routes and health.
@@ -147,6 +149,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 
 	e := &c.Engine
 	e.StoreDSN = str("NOTIFY_PG_DSN", "")
+	c.OwnerDSN = str("NOTIFY_PG_OWNER_DSN", "")
 	e.RedisURL = str("NOTIFY_REDIS_URL", "")
 	num("NOTIFY_SHARDS", &e.Shards)
 	num("NOTIFY_CLAIM_BATCH", &e.ClaimBatch)

@@ -47,6 +47,7 @@ type settings struct {
 	notify        bool
 	retireLock    time.Duration
 	defaultLocale string
+	owner         *pgxpool.Pool // nil: the store's own pool makes and drops partitions
 }
 
 // Option configures a store of this package.
@@ -82,9 +83,13 @@ func WithDefaultLocale(locale string) Option {
 	return func(s *settings) { s.defaultLocale = locale }
 }
 
-// WithOwnerPool is where partitions are created and dropped.
+// WithOwnerPool sets the pool whose role owns the schema, which partitions are created and dropped on
+// (EnsurePartitions, RetirePartitions): the two things here that only an owner may do. With it, the store's
+// own pool can be a role that reads and writes and cannot switch row-level security off (D65). The role must
+// be the one the schema was migrated as, so that its default privileges reach the partitions it makes. Without
+// it, the store's pool does everything, and needs to own the tables.
 func WithOwnerPool(pool *pgxpool.Pool) Option {
-	return func(*settings) { _ = pool }
+	return func(s *settings) { s.owner = pool }
 }
 
 // defaultRetireLockTimeout is how long RetirePartitions waits for the lock a drop needs.
@@ -107,6 +112,14 @@ func newSettings(opts []Option) settings {
 		s.ids = uuidSource{clock: s.clock}
 	}
 	return s
+}
+
+// ddl is the pool partitions are created and dropped on.
+func (s *Store) ddl() *pgxpool.Pool {
+	if s.owner != nil {
+		return s.owner
+	}
+	return s.pool
 }
 
 // New returns a Store over pool.

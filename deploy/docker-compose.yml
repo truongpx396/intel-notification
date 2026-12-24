@@ -16,8 +16,9 @@ services:
       POSTGRES_DB: notify
     volumes:
       - pgdata:/var/lib/postgresql/data
-      # On first boot of an empty volume, 10-role.sh creates the application role (a role with neither
-      # SUPERUSER nor BYPASSRLS, which notifyd insists on). The migrate service applies the schema as it.
+      # On first boot of an empty volume, 10-role.sh creates the schema's owner, which the migrate service applies
+      # the schema as, and the role notifyd serves as, which owns nothing (D65). Neither is a SUPERUSER or
+      # BYPASSRLS, which notifyd insists on.
       - ../deploy/initdb:/docker-entrypoint-initdb.d:ro
     healthcheck:
       # Over TCP: the init scripts run on a temporary server that listens on the socket only, so a socket
@@ -42,7 +43,7 @@ services:
       timeout: 3s
       retries: 20
 
-  # Applies the schema and records it, as the application role, then exits. A new migration is applied by
+  # Applies the schema and records it, as its owner, then exits. A new migration is applied by
   # running it again; it does nothing when the database is up to date.
   migrate:
     build:
@@ -50,7 +51,7 @@ services:
       dockerfile: deploy/Dockerfile
     command: [ "migrate" ]
     environment:
-      NOTIFY_PG_DSN: postgres://notify_owner:owner@postgres:5432/notify?sslmode=disable
+      NOTIFY_PG_OWNER_DSN: postgres://notify_owner:owner@postgres:5432/notify?sslmode=disable
     depends_on:
       postgres: { condition: service_healthy }
 
@@ -76,8 +77,10 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
     environment:
-      # The application role, not a superuser: notifyd refuses a role that bypasses row-level security.
-      NOTIFY_PG_DSN: postgres://notify_owner:owner@postgres:5432/notify?sslmode=disable
+      # It serves as a role that owns nothing, and makes and drops partitions as the owner (D65). Neither is a
+      # superuser: notifyd refuses a role that bypasses row-level security.
+      NOTIFY_PG_DSN: postgres://notify_app:app@postgres:5432/notify?sslmode=disable
+      NOTIFY_PG_OWNER_DSN: postgres://notify_owner:owner@postgres:5432/notify?sslmode=disable
       NOTIFY_REDIS_URL: redis://redis:6379/0
       NOTIFY_REALM_BINDINGS: local-producer=local
       NOTIFY_SHARDS: "16"

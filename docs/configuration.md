@@ -56,7 +56,8 @@ Because zero means "default", the count rules below only ever reject a negative 
 The container reads these and builds a `Config`. In library mode your host does the mapping.
 
 ```bash
-NOTIFY_PG_DSN=postgres://...          # required
+NOTIFY_PG_DSN=postgres://...          # required: the role the service serves as
+NOTIFY_PG_OWNER_DSN=postgres://...    # optional: the schema's owner, for partitions and `migrate`
 NOTIFY_REDIS_URL=redis://...          # required
 NOTIFY_SHARDS=16
 NOTIFY_CLAIM_LEASE=5m
@@ -89,7 +90,8 @@ NOTIFY_DEFAULT_LOCALE=en
 | `NOTIFY_MAX_STREAMS`, `NOTIFY_MAX_STREAMS_PER_RECIPIENT` | The live streams one replica holds at once, in all (`10000`) and for one recipient (`5`). Past the recipient's a stream is refused with `429`, past the replica's with `503`, both with `Retry-After`. Each stream holds a connection from a client, so the limit in all belongs below the file descriptors the process may have ([operations.md](operations.md#capacity-notes)) |
 | `NOTIFY_PROVIDER_REFRESH` | How often `channel_providers` is read again (`1m`). A failed read keeps the configuration in force. A provider is built again only when its row or its credential changed; a credential is resolved at each read, which is how a rotated one is picked up |
 | `NOTIFY_SHUTDOWN_GRACE` | How long a stop waits for work in flight (default: `NOTIFY_CLAIM_LEASE`, which every send finishes within). On SIGTERM no more deliveries are claimed, live streams end at once (clients reconnect), requests get 15s to finish, and sends in flight are completed and recorded. The orchestrator's termination grace (`terminationGracePeriodSeconds`, `stop_grace_period`) must exceed it, or lower it and accept that a send cut off by the kill is redelivered. A second signal ends the process at once |
-| `NOTIFY_ALLOW_NEWER_SCHEMA` | `true` starts the service against a database a newer build has migrated, which is how a binary is rolled back. Without it, a database behind, ahead of or changed under the build is refused. `notifyd migrate` applies the schema and reads `NOTIFY_PG_DSN` alone ([operations.md](operations.md#the-schema)) |
+| `NOTIFY_ALLOW_NEWER_SCHEMA` | `true` starts the service against a database a newer build has migrated, which is how a binary is rolled back. Without it, a database behind, ahead of or changed under the build is refused. `notifyd migrate` applies the schema and reads `NOTIFY_PG_OWNER_DSN`, or `NOTIFY_PG_DSN` without it, and nothing else ([operations.md](operations.md#the-schema)) |
+| `NOTIFY_PG_OWNER_DSN` | The schema owner's connection, used to create and drop partitions and by `notifyd migrate`, so that `NOTIFY_PG_DSN` can name a role that reads and writes and owns nothing ([two roles](security.md#the-database-role)). A role that does not own the schema, or that bypasses row-level security, is refused at start. An `api` process ignores it. Unset, the one role does everything, and the service warns that it owns the schema |
 | `NOTIFY_ALLOW_PRIVILEGED_DB_ROLE` | `true` lets the service run as a superuser or `BYPASSRLS` role. **Isolation is not held with it**: it is for a throwaway development database. Without it `notifyd` refuses to start as one |
 | `NOTIFY_DIRECTORY_INSECURE` | `true` dials the hosts' `Directory` services without TLS (development) |
 | `NOTIFY_INGEST_REPLICAS` | Replicas of the ingest stream and of the dead-letter stream (`1`). Use 3 in production: JetStream with an R3 stream is what makes an acknowledged publish survive a node |

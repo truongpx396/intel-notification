@@ -33,8 +33,8 @@ BEGIN;
 -- calls this for each new partition; `make verify-schema` fails if any
 -- recipient-scoped relation lacks it.
 --
--- FORCE, because the worker connects as the table owner, and an owner bypasses
--- its own policy unless forced. No WITH CHECK clause: the USING expression
+-- FORCE, because an owner bypasses its own policy unless forced, and a deployment
+-- with one role serves as the owner (D65). No WITH CHECK clause: the USING expression
 -- doubles as one, so an INSERT or UPDATE can only write inside the scope.
 -- ---------------------------------------------------------------------------
 CREATE FUNCTION notify_apply_recipient_scope(p_table regclass) RETURNS void

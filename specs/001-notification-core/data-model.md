@@ -60,8 +60,9 @@ realm = current_setting('notify.realm', true) AND tenant_kind = … AND tenant_i
 
 Three rules make it hold ([D17](design-decisions.md#d17)):
 
-- **Forced**, because the worker connects as the table owner, and an owner bypasses its own policy
-  unless forced.
+- **Forced**, because an owner bypasses its own policy unless forced, and a deployment with one role
+  serves as the owner. A role that owns nothing is held by `ENABLE` alone, and cannot switch it off
+  ([D65](design-decisions.md#d65), TEST 16).
 - **On every partition**, because PostgreSQL applies a partitioned table's policy only to queries
   through the parent. Partition provisioning calls `notify_apply_recipient_scope()` for each new
   partition, and TEST 5 fails if any partition lacks it. `Maintenance.CheckPartitions` reports, from

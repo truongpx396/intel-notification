@@ -218,7 +218,8 @@ var partitionedTables = []string{domain.TableNotifications, domain.TableDeliveri
 // row-level security to its partitions, so an unscoped partition queried by
 // name would show every recipient's rows (D17). Bounds are UTC month starts.
 //
-// The pool's role needs CREATE on the schema. Returns the partitions created.
+// It runs on the owner's pool (WithOwnerPool), whose role needs CREATE on the schema and to own the
+// partitioned tables. Returns the partitions created.
 func (s *Store) EnsurePartitions(ctx context.Context, from time.Time, months int) ([]string, error) {
 	if months < 1 {
 		return nil, fmt.Errorf("ensure partitions: months must be >= 1, got %d", months)
@@ -226,7 +227,7 @@ func (s *Store) EnsurePartitions(ctx context.Context, from time.Time, months int
 	from = from.UTC()
 	first := time.Date(from.Year(), from.Month(), 1, 0, 0, 0, 0, time.UTC)
 	var created []string
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	err := pgx.BeginFunc(ctx, s.ddl(), func(tx pgx.Tx) error {
 		created = created[:0]
 		for i := range months {
 			lo := first.AddDate(0, i, 0)
@@ -422,7 +423,7 @@ func (s *Store) RetirePartitions(ctx context.Context, table string, before time.
 		errs    []error
 	)
 	for _, p := range candidates {
-		err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		err := pgx.BeginFunc(ctx, s.ddl(), func(tx pgx.Tx) error {
 			if _, err := tx.Exec(ctx, `SELECT set_config('lock_timeout', $1, true)`,
 				fmt.Sprintf("%dms", s.retireLock.Milliseconds())); err != nil {
 				return err

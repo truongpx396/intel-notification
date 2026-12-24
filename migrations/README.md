@@ -2,7 +2,7 @@
 
 Applied in filename order. Verified against **PostgreSQL 16** by `make verify-schema`, which runs them
 against a throwaway container and asserts the guarantees they are supposed to provide — as the table
-owner, the role a worker actually uses.
+owner, which `FORCE` holds, and (TEST 16) as a serving role that owns nothing (D65).
 
 | File | Contents |
 |---|---|

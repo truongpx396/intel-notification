@@ -70,8 +70,9 @@ that has never finished has a null `last_finished_at`, which the failing alarm c
 
 ## The schema
 
-`notifyd migrate` applies what the database does not have, with `NOTIFY_PG_DSN` alone, as the role that owns the
-schema, over a direct connection (not a pooler that works by transaction: the runner holds a session advisory lock).
+`notifyd migrate` applies what the database does not have, with `NOTIFY_PG_OWNER_DSN` (or `NOTIFY_PG_DSN` when it
+is not set) and nothing else, as the role that owns the schema
+([two roles](security.md#the-database-role)), over a direct connection (not a pooler that works by transaction: the runner holds a session advisory lock).
 It is safe to run again, and from several places at once. Run it before the new binary is rolled out; `notifyd`
 refuses to start against a database that is behind its build or whose applied files are not its build's
 ([D61](../specs/001-notification-core/design-decisions.md#d61)). Migrations only go forward, so to roll a binary back
