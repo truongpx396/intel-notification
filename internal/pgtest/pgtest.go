@@ -19,9 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -157,52 +155,29 @@ func (c *cluster) checkServer(ctx context.Context, image string) error {
 	return checkMajor(os.Getenv("PGTEST_EXPECT_MAJOR"), num)
 }
 
-// buildTemplate applies every migration as the superuser, then hands every
-// table, partition and function to the owner role.
+// buildTemplate applies the schema as the owner role, with the runner a deployment uses, so every
+// database a test is given is one a deployment would have: owned by that role, and recorded.
 func (c *cluster) buildTemplate(ctx context.Context) error {
 	cfg := c.super.ConnConfig.Copy()
 	cfg.Database = templateDB
-	conn, err := pgx.ConnectConfig(ctx, cfg)
+	super, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = conn.Close(ctx) }()
-
-	// PostgreSQL 15+ no longer lets PUBLIC create in the public schema; the owner
-	// needs CREATE to provision partitions.
-	if _, err := conn.Exec(ctx, "GRANT USAGE, CREATE ON SCHEMA public TO "+ownerRole); err != nil {
+	defer func() { _ = super.Close(ctx) }()
+	// PostgreSQL 15+ no longer lets PUBLIC create in the public schema; the owner needs CREATE to
+	// build it and to provision partitions.
+	if _, err := super.Exec(ctx, "GRANT USAGE, CREATE ON SCHEMA public TO "+ownerRole); err != nil {
 		return err
 	}
-	names, err := fs.Glob(migrations.FS, "*.sql")
+	owned := cfg.Copy()
+	owned.User, owned.Password = ownerRole, ownerPassword
+	owner, err := pgx.ConnectConfig(ctx, owned)
 	if err != nil {
 		return err
 	}
-	slices.Sort(names)
-	for _, name := range names {
-		sql, err := fs.ReadFile(migrations.FS, name)
-		if err != nil {
-			return err
-		}
-		// The simple protocol runs a whole file, with its BEGIN/COMMIT, as-is.
-		if _, err := conn.PgConn().Exec(ctx, string(sql)).ReadAll(); err != nil {
-			return fmt.Errorf("%s: %w", name, err)
-		}
-	}
-	_, err = conn.Exec(ctx, `
-DO $$
-DECLARE r record;
-BEGIN
-    FOR r IN SELECT c.oid::regclass AS t FROM pg_class c
-              WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p')
-    LOOP
-        EXECUTE format('ALTER TABLE %s OWNER TO `+ownerRole+`', r.t);
-    END LOOP;
-    FOR r IN SELECT p.oid::regprocedure AS f FROM pg_proc p
-              WHERE p.pronamespace = 'public'::regnamespace
-    LOOP
-        EXECUTE format('ALTER FUNCTION %s OWNER TO `+ownerRole+`', r.f);
-    END LOOP;
-END $$`)
+	defer func() { _ = owner.Close(ctx) }()
+	_, err = migrations.Apply(ctx, owner)
 	return err
 }
 

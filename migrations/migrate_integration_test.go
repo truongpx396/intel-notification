@@ -96,7 +96,7 @@ func TestAnAppliedMigrationThatIsNotThisBuildsIsRefused(t *testing.T) {
 			if err := migrations.Check(t.Context(), db.Owner); !errors.Is(err, tc.want) {
 				t.Errorf("Check = %v, want %v", err, tc.want)
 			}
-			if tc.want != migrations.ErrBehind {
+			if !errors.Is(tc.want, migrations.ErrBehind) {
 				if _, err := migrations.Apply(t.Context(), conn(t, db)); !errors.Is(err, tc.want) {
 					t.Errorf("Apply = %v, want %v", err, tc.want)
 				}
