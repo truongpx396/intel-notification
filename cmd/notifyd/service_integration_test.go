@@ -1396,3 +1396,27 @@ func TestATopicChangedThroughTheServiceIsSeenAtOnce(t *testing.T) {
 	send("k1", domain.PriorityInfo)
 	send("k2", domain.PriorityCritical)
 }
+
+// D68. A producer that reuses a key is told, over gRPC, and an operator can alarm on it.
+func TestAReusedKeyIsSaidToTheProducerAndScrapedFromMetrics(t *testing.T) {
+	t.Parallel()
+	w := startService(t, false)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	def := domain.TopicDef{DefaultChannels: []domain.ChannelKind{"in_app"}, DefaultPriority: domain.PriorityInfo}
+	if _, err := w.catalog.UpsertTopic(ctx, "build_done", def); err != nil {
+		t.Fatal(err)
+	}
+	note := domain.Notification{Tenant: wsTenant, Recipient: ada, Topic: "build_done", IdemKey: "build", Title: "Build 1 is done"}
+	if r, err := w.sender.Notify(ctx, note); err != nil || !r.Applied {
+		t.Fatalf("Notify = %+v, %v, want applied", r, err)
+	}
+	note.Title = "Build 2 is done"
+	if r, err := w.sender.Notify(ctx, note); err != nil || r.Applied || !r.ContentMismatch {
+		t.Fatalf("Notify under a spent key = %+v, %v, want a replay that reports the mismatch", r, err)
+	}
+	code, body := httpGet(t, "http://"+w.svc.MetricsAddr()+"/metrics")
+	if want := `notify_idempotency_mismatch_total{realm="local"} 1`; code != http.StatusOK || !strings.Contains(body, want) {
+		t.Errorf("/metrics = %d with no %q", code, want)
+	}
+}

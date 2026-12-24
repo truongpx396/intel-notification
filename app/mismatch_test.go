@@ -40,7 +40,7 @@ func TestAPreCheckHitSaysWhenTheContentIsNotWhatTheKeyWasAcceptedFor(t *testing.
 			if tc.mismatch {
 				want = 1
 			}
-			if got := metrics.CountWith(domain.MetricIdemMismatch, map[string]string{domain.LabelTopic: string(second.Topic)}); got != want {
+			if got := metrics.CountWith(domain.MetricIdemMismatch, map[string]string{domain.LabelRealm: string(planRealm)}); got != want {
 				t.Errorf("%s counted %d, want %d", domain.MetricIdemMismatch, got, want)
 			}
 		})
@@ -57,7 +57,7 @@ func TestAnAppliedNotificationIsRememberedWithItsFingerprint(t *testing.T) {
 	if len(f.pre.remembered) != 1 {
 		t.Fatalf("remembered %d entries, want 1", len(f.pre.remembered))
 	}
-	id, fp := domain.ParsePreCheckEntry(f.pre.remembered[0].NotificationID)
+	id, fp := domain.ParsePreCheckEntry(f.pre.remembered[0].Entry)
 	if id != "n-1" || fp == "" || fp != domain.ContentFingerprint(nt) {
 		t.Errorf("remembered id %q with fingerprint %q, want n-1 and the content's", id, fp)
 	}
@@ -93,7 +93,7 @@ func TestAMismatchTheStoreReportsIsCounted(t *testing.T) {
 			Recipients: []domain.Recipient{{Kind: "user", ID: "u1"}}, Topic: bcastTopic, IdemKey: "launch"}); err != nil {
 			t.Fatal(err)
 		}
-		if got := metrics.CountWith(domain.MetricIdemMismatch, map[string]string{domain.LabelTopic: string(bcastTopic)}); got != 1 {
+		if got := metrics.CountWith(domain.MetricIdemMismatch, map[string]string{domain.LabelRealm: string(planRealm)}); got != 1 {
 			t.Errorf("%s counted %d, want 1", domain.MetricIdemMismatch, got)
 		}
 	})

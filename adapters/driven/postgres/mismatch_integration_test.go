@@ -62,6 +62,9 @@ func TestABroadcastReplayThatSaysSomethingElseSaysSo(t *testing.T) {
 	}{
 		{"the same again", func(*domain.BroadcastRequest) {}, false},
 		{"another priority", func(b *domain.BroadcastRequest) { b.Priority = domain.PriorityCritical }, false},
+		{"the recipients in another order", func(b *domain.BroadcastRequest) {
+			b.Recipients = []domain.Recipient{b.Recipients[1], b.Recipients[0]}
+		}, false},
 		{"another title", func(b *domain.BroadcastRequest) { b.Title = "Else" }, true},
 		{"other data", func(b *domain.BroadcastRequest) { b.Data = map[string]any{"v": 2.0} }, true},
 		{"other recipients", func(b *domain.BroadcastRequest) { b.Recipients = b.Recipients[:1] }, true},

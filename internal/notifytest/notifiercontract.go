@@ -194,6 +194,36 @@ func NotifierContract(t *testing.T, newEnv func(t *testing.T) *Env, opts ...Cont
 		}
 	})
 
+	t.Run("a reused key with other content is a replay that says so (D68)", func(t *testing.T) {
+		t.Parallel()
+		f := newNotifierFixture(t, newEnv)
+		first := f.notify(f.note("k1"))
+		if retry := f.notify(f.note("k1")); retry.Applied || retry.ContentMismatch {
+			t.Fatalf("a retry = %+v, want a replay with no mismatch", retry)
+		}
+		other := f.note("k1")
+		other.Body = "Your upload failed."
+		r := f.notify(other)
+		if r.Applied || r.NotificationID != first.NotificationID || !r.ContentMismatch {
+			t.Fatalf("a reused key = %+v, want a replay of %s that reports the mismatch", r, first.NotificationID)
+		}
+		if n := f.rows("notifications", f.id); n != 1 {
+			t.Errorf("%d notifications, want the first one alone", n)
+		}
+
+		b := domain.BroadcastRequest{Tenant: f.id.Tenant, Topic: contractTopic, IdemKey: "b1",
+			Recipients: []domain.Recipient{f.id.Recipient}, Title: "Done"}
+		sent, err := f.e.Notifier.Broadcast(t.Context(), b)
+		if err != nil || !sent.Applied || sent.ContentMismatch {
+			t.Fatalf("Broadcast = %+v, %v, want applied", sent, err)
+		}
+		b.Title = "Not done"
+		again, err := f.e.Notifier.Broadcast(t.Context(), b)
+		if err != nil || again.Applied || again.BroadcastID != sent.BroadcastID || !again.ContentMismatch {
+			t.Fatalf("a reused broadcast key = %+v, %v, want a replay of %s that reports the mismatch", again, err, sent.BroadcastID)
+		}
+	})
+
 	t.Run("the same user in two tenants gets both (D18)", func(t *testing.T) {
 		t.Parallel()
 		f := newNotifierFixture(t, newEnv)
@@ -244,8 +274,9 @@ func NotifierContract(t *testing.T, newEnv func(t *testing.T) *Env, opts ...Cont
 		if !r.Applied {
 			t.Fatal("the retry was swallowed by a pre-check written before the commit")
 		}
-		if id, ok, _ := f.e.PreCheck.Seen(t.Context(), key); !ok || id != r.NotificationID {
-			t.Fatalf("after the commit the pre-check holds %q, %v, want %s: it is written once the commit has happened", id, ok, r.NotificationID)
+		entry, ok, _ := f.e.PreCheck.Seen(t.Context(), key)
+		if id, _ := domain.ParsePreCheckEntry(entry); !ok || id != r.NotificationID {
+			t.Fatalf("after the commit the pre-check holds %q, %v, want %s: it is written once the commit has happened", entry, ok, r.NotificationID)
 		}
 	})
 

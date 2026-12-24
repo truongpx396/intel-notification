@@ -106,7 +106,7 @@ func (p *recPreCheck) Seen(_ context.Context, key string) (string, bool, error) 
 
 func (p *recPreCheck) Remember(_ context.Context, key, id string, ttl time.Duration) error {
 	p.ev.add("remember")
-	p.remembered = append(p.remembered, notifytest.PreCheckWrite{Key: key, NotificationID: id, TTL: ttl})
+	p.remembered = append(p.remembered, notifytest.PreCheckWrite{Key: key, Entry: id, TTL: ttl})
 	return p.rememberErr
 }
 
@@ -334,8 +334,9 @@ func TestPreCheckIsReadBeforeAndWrittenAfterTheCommit(t *testing.T) {
 		t.Fatalf("%d entries remembered, want 1", len(f.pre.remembered))
 	}
 	w := f.pre.remembered[0]
-	if w.Key != want || w.NotificationID != "n-1" || w.TTL != 6*time.Hour {
-		t.Errorf("remembered %+v, want key %s, id n-1 and the configured PreCheckTTL 6h", w, want)
+	entry := domain.PreCheckEntry("n-1", domain.ContentFingerprint(f.note("invoice:42:overdue")))
+	if w.Key != want || w.Entry != entry || w.TTL != 6*time.Hour {
+		t.Errorf("remembered %+v, want key %s, entry %s and the configured PreCheckTTL 6h", w, want, entry)
 	}
 }
 

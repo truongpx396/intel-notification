@@ -27,7 +27,7 @@ const (
 
 	// MetricIdemMismatch counts a replay whose content differs from what its key was
 	// accepted for: a producer is reusing a key, and what it sent will not be
-	// delivered (D68). Label: topic.
+	// delivered (D68). Label: realm, never the topic, which a pre-check hit does not validate.
 	MetricIdemMismatch = "notify.idempotency.mismatch"
 
 	// MetricDBOldestXminAge is a gauge: the age in seconds of the oldest transaction
@@ -69,7 +69,7 @@ const OutcomeRetry = "retry"
 // The labels those counters carry.
 const (
 	LabelChannel    = "channel"
-	LabelTopic      = "topic"
+	LabelRealm      = "realm"
 	LabelReason     = "reason"
 	LabelTable      = "table"
 	LabelMonth      = "month"
