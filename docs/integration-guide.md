@@ -117,6 +117,10 @@ One `TemplateRenderer` handles every topic, channel and locale — your own, or 
 rendered at read time in the viewer's locale, so changing a template changes how existing items read.
 `Title` and `Body` still exist, as fallback copy for topics you have not templated yet.
 
+An email body is HTML, and everything the data carries is escaped where it is written, the fallback copy included, so
+a user's words show as words. Write markup in the template, never in `Data`. HTML comments in a template are
+removed, conditional comments included.
+
 ## 5. Wire the driven ports (library mode)
 
 ```go

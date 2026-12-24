@@ -16,7 +16,7 @@ Four kinds of entry carry a tag:
 - **measured** comes from running the system rather than reading it: D38, and the amendments marked on
   D19 and D20. Each states what was run and what was not.
 - **built** comes from implementing a stage and finding the specification silent where the code had to
-  choose: D39–D59. Each names the test that holds the choice, so a later reader can tell what was
+  choose: D39–D60. Each names the test that holds the choice, so a later reader can tell what was
   decided from what merely happened.
 
 Every entry that claims a property names the test that asserts it: a schema test (`TEST n` in
@@ -1698,6 +1698,30 @@ three relays more than it. A start-up check reads configured timeouts and not wh
 a channel a host wrote.
 
 Held by `TestASendThatOutlivesItsBudgetIsRetriedUnderTheHeldLease` and `TestEachProviderGetsAShareOfTheTimeLeft`.
+
+## D60 — A channel declares what its body is, and an HTML body escapes what the data carries · *review*
+
+**Decision.** `ChannelCapabilities.BodyFormat` is `text` (the zero value) or `html`; the email channel declares
+`html`. The renderer runs an HTML channel's body template with `html/template`, under the same closed function map
+and the same restrictions (D55), so what the data carries is escaped for the place it is written to; the subject and
+the structured data are not markup and are not escaped. With no template, the fallback `Body` is escaped and its
+line breaks kept. The catalog checks an HTML channel's body can be escaped when it is saved, without executing it.
+A composite channel is `html` if any member is.
+
+**Alternative.** Escape in the email channel, or ask producers to send data that is already safe.
+
+**What goes wrong without it.** `Notification.Data` is producer-supplied and routinely carries an end user's words: a
+display name, a comment, a project title. Inserted verbatim into HTML, a user who names themselves
+`<a href="https://evil.example">Reset your password</a>` gets that link mailed, from the product's own domain, to
+everyone notified about them. A channel cannot escape what it is handed, because it cannot tell the template's
+markup from the data's; only the renderer can, and it needs to be told what the body is.
+
+**What it costs.** `html/template` removes HTML comments, conditional comments for old mail clients included, and
+filters a `javascript:` URL in an `href` to `#ZgotmplZ`.
+
+Held by `TestAnHTMLBodyEscapesWhatTheDataCarries`, `TestTheFallbackCopyIsEscapedForAnHTMLChannel`,
+`TestCatalogRefusesAnHTMLTemplateThatCannotBeEscaped` and
+`TestEmailDeclaresWhatItIsAndTakesItsDedupFromTheProvider`.
 
 ## Open decisions
 

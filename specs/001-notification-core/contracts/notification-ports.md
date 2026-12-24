@@ -443,11 +443,21 @@ type ChannelCapabilities struct {
 	NeedsAddress bool // false ⇒ addressed by the recipient identity alone (in_app)
 	RichContent  bool // consumes RenderedContent.Data (Slack blocks, push payload)
 	InboxBacked  bool // enabling this channel makes the notification visible in the inbox (D26)
+	// BodyFormat is what RenderedContent.Body is to the channel. The renderer escapes what the data
+	// carries for an HTML body (D60): a producer's data is often an end user's words.
+	BodyFormat BodyFormat
 
 	// Dedup is the strength of this channel's idempotency on Delivery.IdemKey (D32).
 	Dedup       DedupLevel
 	DedupWindow time.Duration // with DedupProvider: how long the provider remembers a key
 }
+
+type BodyFormat string
+
+const (
+	FormatText BodyFormat = ""     // the zero value: sent as it is
+	FormatHTML BodyFormat = "html" // escaped by the renderer, the no-template fallback included
+)
 
 type DedupLevel int
 
@@ -737,6 +747,7 @@ type RenderRequest struct {
 	Locale      string
 	Data        map[string]any
 	Digest      []Notification // members, for a digest
+	BodyFormat  BodyFormat     // the channel's (D60): an HTML body escapes what the data carries
 }
 
 type RenderedContent struct {

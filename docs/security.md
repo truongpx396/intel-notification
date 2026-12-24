@@ -165,5 +165,7 @@ table before it reaches a backup.
 - It does not audit reads of the inbox. It records what was sent and delivered, not who looked.
 - It does not authenticate recipients itself. That is the host's session layer, or the host-signed token
   in service mode.
-- It does not sanitize bodies. Channels escape content for their medium; the engine stores data verbatim
-  and templates render it.
+- It does not sanitize bodies. The engine stores data verbatim; a channel declares what its body is, and for an
+  HTML body (email) the renderer escapes what the data carries with Go's `html/template`, and escapes the
+  no-template fallback copy ([D60](../specs/001-notification-core/design-decisions.md#d60)). A template author is
+  trusted with markup: what is escaped is the data, not the template.
