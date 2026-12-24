@@ -32,9 +32,9 @@ func validConfig() Config {
 		IdempotencyWindow: 48 * time.Hour,
 		PreCheckTTL:       12 * time.Hour,
 
-		RetentionWindow:      24 * time.Hour,
-		DeliveryLogRetention: 12 * time.Hour,
-		DeadLetterRetention:  6 * time.Hour,
+		RetentionWindow:      60 * 24 * time.Hour,
+		DeliveryLogRetention: 10 * 24 * time.Hour,
+		DeadLetterRetention:  9 * 24 * time.Hour,
 
 		DigestMax:           20,
 		UnreadCap:           9,
@@ -127,6 +127,50 @@ func TestConfigValidate(t *testing.T) {
 		{"ClaimLease of one nanosecond", func() Config { c := validConfig(); c.ClaimLease = time.Nanosecond; return c }, nil, "positive is the whole rule"},
 		{"PollInterval below zero", func() Config { c := validConfig(); c.PollInterval = -time.Nanosecond; return c }, []string{"PollInterval"}, ""},
 		{"PollInterval of one nanosecond", func() Config { c := validConfig(); c.PollInterval = time.Nanosecond; return c }, nil, ""},
+
+		{"BackoffBase below zero", func() Config { c := validConfig(); c.BackoffBase = -time.Second; return c }, []string{"BackoffBase"}, ""},
+		{"both backoffs below zero",
+			func() Config { c := validConfig(); c.BackoffBase, c.BackoffCeiling = -2*time.Second, -time.Second; return c },
+			[]string{"BackoffBase", "BackoffCeiling"}, "a ceiling above a negative base is still no interval"},
+		{"PreCheckTTL below zero", func() Config { c := validConfig(); c.PreCheckTTL = -time.Second; return c }, []string{"PreCheckTTL"}, ""},
+
+		// Retention (R-22). The job retires every partition older than now less the window, so a
+		// window in the past's direction of zero takes every past month with it.
+		{"RetentionWindow below zero", func() Config { c := validConfig(); c.RetentionWindow = -90 * 24 * time.Hour; return c },
+			[]string{"RetentionWindow"}, "the cutoff would be in the future"},
+		{"DeliveryLogRetention below zero", func() Config { c := validConfig(); c.DeliveryLogRetention = -time.Hour; return c },
+			[]string{"DeliveryLogRetention"}, ""},
+		{"DeadLetterRetention below zero", func() Config { c := validConfig(); c.DeadLetterRetention = -time.Hour; return c },
+			[]string{"DeadLetterRetention"}, ""},
+		{"90h typed for 90 days", func() Config { c := validConfig(); c.RetentionWindow = 90 * time.Hour; return c },
+			[]string{"RetentionWindow"}, "an inbox kept for days, not months, is a typing error that deletes"},
+		{"RetentionWindow just under a month", func() Config { c := validConfig(); c.RetentionWindow = 30*24*time.Hour - 1; return c },
+			[]string{"RetentionWindow"}, ""},
+		{"RetentionWindow of a month", func() Config { c := validConfig(); c.RetentionWindow = 30 * 24 * time.Hour; return c }, nil, "the floor"},
+		{"RetentionWindow under a long IdempotencyWindow",
+			func() Config {
+				c := validConfig()
+				c.IdempotencyWindow = 45 * 24 * time.Hour
+				c.RetentionWindow = 45*24*time.Hour - 1
+				c.DeliveryLogRetention, c.DeadLetterRetention = c.IdempotencyWindow, c.IdempotencyWindow
+				return c
+			},
+			[]string{"RetentionWindow"}, "a replay answers with the first notification, which must still be there"},
+		{"DeliveryLogRetention under the IdempotencyWindow",
+			func() Config { c := validConfig(); c.DeliveryLogRetention = c.IdempotencyWindow - 1; return c },
+			[]string{"DeliveryLogRetention"}, "Status of a notification a key still guards would find no history"},
+		{"DeliveryLogRetention at the IdempotencyWindow",
+			func() Config { c := validConfig(); c.DeliveryLogRetention = c.IdempotencyWindow; return c }, nil, ""},
+		{"DeadLetterRetention under the IdempotencyWindow",
+			func() Config { c := validConfig(); c.DeadLetterRetention = c.IdempotencyWindow - 1; return c },
+			[]string{"DeadLetterRetention"}, ""},
+		{"DeadLetterRetention at the IdempotencyWindow",
+			func() Config { c := validConfig(); c.DeadLetterRetention = c.IdempotencyWindow; return c }, nil, ""},
+		{"BackoffCeiling over the IdempotencyWindow",
+			func() Config { c := validConfig(); c.BackoffCeiling = c.IdempotencyWindow + 1; return c },
+			[]string{"BackoffCeiling"}, "a retry would come after the key stopped guarding the notification"},
+		{"BackoffCeiling at the IdempotencyWindow",
+			func() Config { c := validConfig(); c.BackoffCeiling = c.IdempotencyWindow; return c }, nil, ""},
 
 		// BackoffCeiling < BackoffBase.
 		{"ceiling one nanosecond under the base",
