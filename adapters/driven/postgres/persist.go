@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/truongpx396/intel-notification/domain"
 	"github.com/truongpx396/intel-notification/ports"
@@ -23,11 +24,16 @@ INSERT INTO notify_idem (realm, tenant_kind, tenant_id, recipient_kind, recipien
 VALUES ($1, $2, $3, $4, $5, $6, $7::uuid, $8, $8)
 ON CONFLICT (realm, tenant_kind, tenant_id, recipient_kind, recipient_id, idem_key) DO NOTHING`
 
-// replaySQL reads the notification a replayed key was accepted as, and whether it
-// is visible in the inbox. Under the identity's scope, like every read of the
-// inbox row.
+// replaySQL reads the notification a replayed key was accepted as, whether it is
+// visible in the inbox, and whether what arrives now under the key says something
+// else than that row does (D68): its topic, title, body, data and payload, the data
+// compared as jsonb. A row that retention has already removed cannot be compared
+// and reads as the same. Under the identity's scope, like every read of the inbox
+// row.
 const replaySQL = `
-SELECT g.notification_id::text, coalesce(n.inbox_visible, false)
+SELECT g.notification_id::text, coalesce(n.inbox_visible, false),
+       n.id IS NOT NULL AND (n.topic, n.title, n.body, n.data, n.payload)
+           IS DISTINCT FROM ($7::text, $8::text, $9::text, $10::jsonb, $11::jsonb)
   FROM notify_idem g
   LEFT JOIN notifications n
          ON n.id = g.notification_id AND n.created_at = g.notification_created_at
@@ -189,35 +195,63 @@ func (s *Store) persist(ctx context.Context, tx pgx.Tx, id domain.Identity, n do
 		if tag.RowsAffected() == 1 {
 			return s.persistApplied(ctx, tx, id, n, plan, nid, now)
 		}
-		var existing string
-		var visible bool
-		err = tx.QueryRow(ctx, replaySQL, append(identityArgs(id), n.IdemKey)...).Scan(&existing, &visible)
+		r, err := s.replay(ctx, tx, id, n)
 		if errors.Is(err, pgx.ErrNoRows) {
 			continue
 		}
 		if err != nil {
 			return domain.Receipt{}, fmt.Errorf("persist: replay: %w", err)
 		}
-		return domain.Receipt{NotificationID: existing, IdemKey: n.IdemKey, InboxVisible: visible}, nil
+		return r, nil
 	}
 	return domain.Receipt{}, errors.New("persist: the idempotency guard kept changing under the insert")
 }
 
-// persistApplied writes everything after the guard.
-func (s *Store) persistApplied(ctx context.Context, tx pgx.Tx, id domain.Identity, n domain.Notification,
-	plan domain.DeliveryPlan, nid string, now time.Time) (domain.Receipt, error) {
-
+// replay is the receipt of a key that was already accepted. It is pgx.ErrNoRows when
+// the guard row has gone since the insert that met it.
+func (s *Store) replay(ctx context.Context, tx pgx.Tx, id domain.Identity, n domain.Notification) (domain.Receipt, error) {
 	data, err := jsonObject(n.Data)
 	if err != nil {
-		return domain.Receipt{}, fmt.Errorf("persist: data: %w", err)
+		return domain.Receipt{}, fmt.Errorf("data: %w", err)
 	}
 	payload, err := jsonObject(n.Payload)
 	if err != nil {
-		return domain.Receipt{}, fmt.Errorf("persist: payload: %w", err)
+		return domain.Receipt{}, fmt.Errorf("payload: %w", err)
+	}
+	r := domain.Receipt{IdemKey: n.IdemKey}
+	err = tx.QueryRow(ctx, replaySQL, append(identityArgs(id), n.IdemKey, string(n.Topic), n.Title, n.Body, data, payload)...).
+		Scan(&r.NotificationID, &r.InboxVisible, &r.ContentMismatch)
+	if err != nil {
+		return domain.Receipt{}, err
+	}
+	return r, nil
+}
+
+// stmt is one write, named for the error it may fail with.
+type stmt struct {
+	what string
+	sql  string
+	args []any
+}
+
+// appliedWrites is what an accepted notification writes after its guard: the inbox row, the
+// queue rows and the dropped-channel records. It reports whether any delivery was queued, which
+// an announcement is for, and the channels that are folded into a digest window instead, which
+// are appended one at a time because opening a window can lose a race and be tried again.
+func (s *Store) appliedWrites(id domain.Identity, n domain.Notification, plan domain.DeliveryPlan,
+	nid string, now time.Time) (writes []stmt, queuedAny bool, digested []domain.ChannelKind, err error) {
+
+	data, err := jsonObject(n.Data)
+	if err != nil {
+		return nil, false, nil, fmt.Errorf("data: %w", err)
+	}
+	payload, err := jsonObject(n.Payload)
+	if err != nil {
+		return nil, false, nil, fmt.Errorf("payload: %w", err)
 	}
 	attributes, err := jsonObject(n.Attributes)
 	if err != nil {
-		return domain.Receipt{}, fmt.Errorf("persist: attributes: %w", err)
+		return nil, false, nil, fmt.Errorf("attributes: %w", err)
 	}
 	visibleFrom, occurredAt := plan.VisibleFrom, n.OccurredAt
 	if visibleFrom.IsZero() {
@@ -226,15 +260,12 @@ func (s *Store) persistApplied(ctx context.Context, tx pgx.Tx, id domain.Identit
 	if occurredAt.IsZero() {
 		occurredAt = now
 	}
-	if _, err := tx.Exec(ctx, persistInboxSQL, nid, string(id.Realm), id.Tenant.Kind, id.Tenant.ID,
+	writes = append(writes, stmt{"inbox row", persistInboxSQL, []any{nid, string(id.Realm), id.Tenant.Kind, id.Tenant.ID,
 		id.Recipient.Kind, id.Recipient.ID, string(n.Topic), string(n.Priority), data, n.Title, n.Body,
-		payload, attributes, n.IdemKey, plan.InboxVisible, visibleFrom, occurredAt, now); err != nil {
-		return domain.Receipt{}, fmt.Errorf("persist: inbox row: %w", err)
-	}
+		payload, attributes, n.IdemKey, plan.InboxVisible, visibleFrom, occurredAt, now}})
 
 	var queued []queuedDelivery
 	var dropped []droppedDelivery
-	var digested []domain.ChannelKind
 	for _, d := range plan.Deliveries {
 		switch d.Mode {
 		case domain.PlanImmediate, domain.PlanDeferred:
@@ -258,7 +289,7 @@ func (s *Store) persistApplied(ctx context.Context, tx pgx.Tx, id domain.Identit
 	if len(queued) > 0 {
 		rows, err := json.Marshal(queued)
 		if err != nil {
-			return domain.Receipt{}, err
+			return nil, false, nil, err
 		}
 		var deliverBefore *time.Time
 		if !n.DeliverBefore.IsZero() {
@@ -266,16 +297,7 @@ func (s *Store) persistApplied(ctx context.Context, tx pgx.Tx, id domain.Identit
 		}
 		args := append([]any{nid, now}, identity...)
 		args = append(args, string(n.Topic), string(n.Priority), int16(plan.Shard), deliverBefore, rows)
-		if _, err := tx.Exec(ctx, persistQueueSQL, args...); err != nil {
-			return domain.Receipt{}, fmt.Errorf("persist: queue rows: %w", err)
-		}
-		if s.notify {
-			// Delivered to a listener at the commit, and discarded with a rollback, so
-			// it can never announce work that is not there (D22, D28).
-			if _, err := tx.Exec(ctx, announceSQL, dispatchChannel); err != nil {
-				return domain.Receipt{}, fmt.Errorf("persist: announce the work: %w", err)
-			}
-		}
+		writes = append(writes, stmt{"queue rows", persistQueueSQL, args})
 	}
 	if len(dropped) > 0 {
 		for i := range dropped {
@@ -285,19 +307,50 @@ func (s *Store) persistApplied(ctx context.Context, tx pgx.Tx, id domain.Identit
 		}
 		rows, err := json.Marshal(dropped)
 		if err != nil {
-			return domain.Receipt{}, err
+			return nil, false, nil, err
 		}
 		args := append([]any{nid, now}, identity...)
 		args = append(args, string(n.Topic), now, rows)
-		if _, err := tx.Exec(ctx, persistDroppedSQL, args...); err != nil {
-			return domain.Receipt{}, fmt.Errorf("persist: dropped records: %w", err)
+		writes = append(writes, stmt{"dropped records", persistDroppedSQL, args})
+	}
+	return writes, len(queued) > 0, digested, nil
+}
+
+// announceStmt tells listeners that work was committed. It is delivered at the commit and
+// discarded with a rollback, so it can never announce work that is not there (D22, D28).
+func announceStmt() stmt { return stmt{"announce the work", announceSQL, []any{dispatchChannel}} }
+
+// appendDigests folds a notification into the windows of the channels that digest it. The scope
+// must already be id's.
+func appendDigests(ctx context.Context, tx pgx.Tx, id domain.Identity, n domain.Notification,
+	plan domain.DeliveryPlan, nid string, createdAt time.Time, channels []domain.ChannelKind) error {
+	for _, ch := range channels {
+		m := domain.DigestMember{Identity: id, Topic: n.Topic, Channel: ch, Shard: plan.Shard, NotificationID: nid, NotificationCreatedAt: createdAt}
+		if _, err := appendDigest(ctx, tx, m, plan.DigestWindow, plan.DigestMax); err != nil {
+			return fmt.Errorf("digest append on %s: %w", ch, err)
 		}
 	}
-	for _, ch := range digested {
-		m := domain.DigestMember{Identity: id, Topic: n.Topic, Channel: ch, Shard: plan.Shard, NotificationID: nid}
-		if _, err := appendDigest(ctx, tx, m, plan.DigestWindow, plan.DigestMax); err != nil {
-			return domain.Receipt{}, fmt.Errorf("persist: digest append on %s: %w", ch, err)
+	return nil
+}
+
+// persistApplied writes everything after the guard.
+func (s *Store) persistApplied(ctx context.Context, tx pgx.Tx, id domain.Identity, n domain.Notification,
+	plan domain.DeliveryPlan, nid string, now time.Time) (domain.Receipt, error) {
+
+	writes, queued, digested, err := s.appliedWrites(id, n, plan, nid, now)
+	if err != nil {
+		return domain.Receipt{}, fmt.Errorf("persist: %w", err)
+	}
+	if queued && s.notify {
+		writes = append(writes, announceStmt())
+	}
+	for _, w := range writes {
+		if _, err := tx.Exec(ctx, w.sql, w.args...); err != nil {
+			return domain.Receipt{}, fmt.Errorf("persist: %s: %w", w.what, err)
 		}
+	}
+	if err := appendDigests(ctx, tx, id, n, plan, nid, now, digested); err != nil {
+		return domain.Receipt{}, fmt.Errorf("persist: %w", err)
 	}
 
 	return domain.Receipt{
@@ -307,6 +360,102 @@ func (s *Store) persistApplied(ctx context.Context, tx pgx.Tx, id domain.Identit
 		InboxVisible:   plan.InboxVisible,
 		Deliveries:     append([]domain.PlannedDelivery(nil), plan.Deliveries...),
 	}, nil
+}
+
+// pageWrite is one notification of a broadcast's page, with its identity.
+type pageWrite struct {
+	id   domain.Identity
+	n    domain.Notification
+	plan domain.DeliveryPlan
+}
+
+// persistPage writes a page's notifications as persist writes one, in a transaction it does not
+// own, and reports how many it accepted; a replay of a key writes nothing and is not counted.
+// The statements are sent in two batches, so a page costs a few round trips and not several for
+// each recipient: first every guard, and then, for the keys the guards accepted, everything else,
+// each recipient's rows under that recipient's scope. The guard table and the digest buffer are
+// worker-only, so they need no scope. Only digest appends go one at a time.
+func (s *Store) persistPage(ctx context.Context, tx pgx.Tx, page []pageWrite) (int, error) {
+	now := s.clock.Now().Truncate(time.Microsecond)
+	nids := make([]string, len(page))
+	accepted := make([]bool, len(page))
+
+	guards := make([]stmt, 0, len(page))
+	took := make(map[int]func(pgconn.CommandTag), len(page))
+	for i, w := range page {
+		nids[i] = s.ids.New()
+		took[len(guards)] = func(tag pgconn.CommandTag) { accepted[i] = tag.RowsAffected() == 1 }
+		guards = append(guards, stmt{fmt.Sprintf("item %d: guard", i), persistGuardSQL,
+			append(identityArgs(w.id), w.n.IdemKey, nids[i], now)})
+	}
+	if err := sendAll(ctx, tx, guards, took); err != nil {
+		return 0, err
+	}
+
+	var (
+		writes   []stmt
+		digested = make([][]domain.ChannelKind, len(page))
+		queued   bool
+		applied  int
+	)
+	for i, w := range page {
+		if !accepted[i] {
+			continue
+		}
+		applied++
+		item, has, digests, err := s.appliedWrites(w.id, w.n, w.plan, nids[i], now)
+		if err != nil {
+			return 0, fmt.Errorf("item %d: %w", i, err)
+		}
+		queued = queued || has
+		digested[i] = digests
+		writes = append(writes, scopeStmt(i, w.id))
+		for _, st := range item {
+			st.what = fmt.Sprintf("item %d: %s", i, st.what)
+			writes = append(writes, st)
+		}
+	}
+	if queued && s.notify {
+		writes = append(writes, announceStmt())
+	}
+	if len(writes) > 0 {
+		if err := sendAll(ctx, tx, writes, nil); err != nil {
+			return 0, err
+		}
+	}
+	for i, w := range page {
+		if err := appendDigests(ctx, tx, w.id, w.n, w.plan, nids[i], now, digested[i]); err != nil {
+			return 0, fmt.Errorf("item %d: %w", i, err)
+		}
+	}
+	return applied, nil
+}
+
+// scopeStmt sets the scope of the i-th item of a batch for the statements after it.
+func scopeStmt(i int, id domain.Identity) stmt {
+	return stmt{fmt.Sprintf("item %d: scope", i), setScopeSQL,
+		[]any{string(id.Realm), id.Tenant.Kind, id.Tenant.ID, id.Recipient.Kind, id.Recipient.ID}}
+}
+
+// sendAll sends the statements as one batch, in one round trip, and names the one that failed.
+// took is called with the result of the statement at its key.
+func sendAll(ctx context.Context, tx pgx.Tx, writes []stmt, took map[int]func(pgconn.CommandTag)) error {
+	b := &pgx.Batch{}
+	for _, w := range writes {
+		b.Queue(w.sql, w.args...)
+	}
+	results := tx.SendBatch(ctx, b)
+	defer results.Close() //nolint:errcheck // Close is called again below, where its error is returned
+	for i, w := range writes {
+		tag, err := results.Exec()
+		if err != nil {
+			return fmt.Errorf("%s: %w", w.what, err)
+		}
+		if f, ok := took[i]; ok {
+			f(tag)
+		}
+	}
+	return results.Close()
 }
 
 // jsonObject encodes a map as a JSON object; a nil or empty map is {}, never null,

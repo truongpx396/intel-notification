@@ -1,8 +1,10 @@
 package httpapi_test
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -310,5 +312,108 @@ func TestAnIdleStreamSendsAHeartbeat(t *testing.T) {
 	conn.NextCount(t)
 	if ev := conn.Next(t); ev.Name != ":" {
 		t.Errorf("next event on an idle stream = %+v, want a comment", ev)
+	}
+}
+
+// R-03: a shutting-down server ends its streams, which would otherwise hold its shutdown until it gave up,
+// and the clients reconnect elsewhere.
+func TestAStreamEndsWhenTheStreamsAreToldTo(t *testing.T) {
+	t.Parallel()
+	until, stop := context.WithCancel(t.Context())
+	defer stop()
+	f := newStreamFx(t, httpapi.WithStreamsUntil(until))
+	f.inbox.onUnread = func() (domain.UnreadCount, error) { return domain.UnreadCount{}, nil }
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.srv.URL+"/notifications/stream", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for token, id := range tokens {
+		if id == alice {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+	}
+	resp, err := f.srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body := bufio.NewReader(resp.Body)
+	if line, err := body.ReadString('\n'); err != nil || !strings.HasPrefix(line, "event: count") {
+		t.Fatalf("the stream began %q, %v", line, err)
+	}
+
+	stop()
+	if _, err := io.ReadAll(body); err != nil {
+		t.Fatalf("the stream did not end when told to: %v", err)
+	}
+}
+
+// openStream opens one live stream as token and returns its response once the server has begun it.
+func openStream(t *testing.T, f *streamFx, token string) (status int, retryAfter string, cancel context.CancelFunc) {
+	t.Helper()
+	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(stop)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.srv.URL+"/notifications/stream", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := f.srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode == http.StatusOK {
+		if line, err := bufio.NewReader(resp.Body).ReadString('\n'); err != nil || !strings.HasPrefix(line, "event: count") {
+			t.Fatalf("the stream began %q, %v", line, err)
+		}
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	return resp.StatusCode, resp.Header.Get("Retry-After"), func() {
+		stop()
+		_ = resp.Body.Close()
+	}
+}
+
+// R-09. A recipient has a cap of streams and the process one, so one session cannot take every
+// connection; a stream that ends gives its place back.
+func TestStreamsAreCappedPerRecipientAndPerProcess(t *testing.T) {
+	t.Parallel()
+	f := newStreamFx(t, httpapi.WithStreamLimits(3, 2))
+	f.inbox.onUnread = func() (domain.UnreadCount, error) { return domain.UnreadCount{}, nil }
+
+	_, _, first := openStream(t, f, "alice")
+	openStream(t, f, "alice")
+	if status, retry, _ := openStream(t, f, "alice"); status != http.StatusTooManyRequests || retry == "" {
+		t.Errorf("alice's third stream = %d, Retry-After %q, want 429 and when to try", status, retry)
+	}
+	openStream(t, f, "bob") // another recipient has places of their own
+	if status, retry, _ := openStream(t, f, "bob"); status != http.StatusServiceUnavailable || retry == "" {
+		t.Errorf("the fourth stream of the process = %d, Retry-After %q, want 503 and when to try", status, retry)
+	}
+	before := f.subs.subscribed.Load()
+	openStream(t, f, "alice")
+	if got := f.subs.subscribed.Load(); got != before {
+		t.Error("a refused stream was subscribed")
+	}
+
+	first()
+	select {
+	case <-f.subs.closedCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stream that left did not close its subscription")
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		status, _, _ := openStream(t, f, "alice")
+		if status == http.StatusOK {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("alice's stream after one left = %d, want its place back", status)
+		}
+		<-time.After(20 * time.Millisecond) // the handler gives the place back just after it closes
 	}
 }

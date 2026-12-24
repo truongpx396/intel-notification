@@ -14,10 +14,10 @@ import (
 // store, and the instant on its clock that it happened. A test reads these to see
 // whether a write came before or after the commit it was meant to follow (D18).
 type PreCheckWrite struct {
-	Key            string
-	NotificationID string
-	TTL            time.Duration
-	At             time.Time
+	Key   string
+	Entry string
+	TTL   time.Duration
+	At    time.Time
 }
 
 type precheckEntry struct {
@@ -63,15 +63,15 @@ func (p *PreCheck) Seen(_ context.Context, key string) (string, bool, error) {
 // Remember implements ports.PreCheck. A ttl that is not positive is refused: it
 // would be an entry that never lapses, and one that outlives the idempotency
 // window could drop a notification the durable guard would accept (D18).
-func (p *PreCheck) Remember(_ context.Context, key, notificationID string, ttl time.Duration) error {
+func (p *PreCheck) Remember(_ context.Context, key, entry string, ttl time.Duration) error {
 	if ttl <= 0 {
 		return fmt.Errorf("notifytest: pre-check ttl %v is not positive", ttl)
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.clock.Now()
-	p.entries[key] = precheckEntry{id: notificationID, expires: now.Add(ttl)}
-	p.writes = append(p.writes, PreCheckWrite{Key: key, NotificationID: notificationID, TTL: ttl, At: now})
+	p.entries[key] = precheckEntry{id: entry, expires: now.Add(ttl)}
+	p.writes = append(p.writes, PreCheckWrite{Key: key, Entry: entry, TTL: ttl, At: now})
 	return nil
 }
 

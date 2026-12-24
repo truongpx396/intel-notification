@@ -486,3 +486,16 @@ type withCaps struct {
 }
 
 func (w withCaps) Capabilities() domain.ChannelCapabilities { return w.caps }
+
+// A body one member reads as HTML must be escaped for it, whichever member sends.
+func TestCompositeIsHTMLWhenAnyMemberIs(t *testing.T) {
+	t.Parallel()
+	log := &callLog{}
+	a, b := newMember("a", log, delivered), newMember("b", log, delivered)
+	b.caps.BodyFormat = domain.FormatHTML
+	for _, c := range []*failover.Channel{failover.New(a, b), failover.New(b, a)} {
+		if got := c.Capabilities().BodyFormat; got != domain.FormatHTML {
+			t.Errorf("BodyFormat = %q, want html", got)
+		}
+	}
+}

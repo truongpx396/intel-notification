@@ -6,8 +6,50 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
+
+	"github.com/truongpx396/intel-notification/domain"
 )
+
+// streamRetryAfter is how long a refused stream is told to wait, in seconds. A place frees when a stream
+// ends, which is when a tab is closed.
+const streamRetryAfter = "10"
+
+// streamLimits counts the live streams of this process and of each recipient in it (R-09).
+type streamLimits struct {
+	total, perRecipient int
+
+	mu   sync.Mutex
+	open int
+	by   map[domain.Identity]int
+}
+
+// take claims a place for id's stream and returns how to give it back, or the status that refuses it: 429
+// when the recipient holds all of theirs, 503 when the process does.
+func (l *streamLimits) take(id domain.Identity) (release func(), refusal int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	switch {
+	case l.by[id] >= l.perRecipient:
+		return nil, http.StatusTooManyRequests
+	case l.open >= l.total:
+		return nil, http.StatusServiceUnavailable
+	}
+	if l.by == nil {
+		l.by = map[domain.Identity]int{}
+	}
+	l.open++
+	l.by[id]++
+	return func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.open--
+		if l.by[id]--; l.by[id] == 0 {
+			delete(l.by, id)
+		}
+	}, 0
+}
 
 // seenCap bounds the notification ids one connection remembers, so a long stream does not grow with
 // every notification it has carried.
@@ -49,6 +91,18 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "locale is a language tag, such as en or fr-CA")
 		return
 	}
+
+	release, refusal := s.limits.take(id)
+	if refusal != 0 {
+		w.Header().Set("Retry-After", streamRetryAfter)
+		msg := "this recipient has as many live streams open as it may"
+		if refusal == http.StatusServiceUnavailable {
+			msg = "no more live streams can be served here just now"
+		}
+		writeError(w, refusal, msg)
+		return
+	}
+	defer release()
 
 	// Subscribe before anything is read or sent, so a nudge published while the count is being read is
 	// held for the loop and not lost.
@@ -97,6 +151,8 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-s.streams:
+			return // the server is stopping; the client reconnects
 		case <-beat.C:
 			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
 				return

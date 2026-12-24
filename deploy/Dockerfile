@@ -5,18 +5,20 @@
 # SUPERUSER nor BYPASSRLS).
 
 # Pinned to the toolchain go.mod names, so the image builds what CI tests.
-FROM golang:1.26.8-trixie AS build
+FROM golang:1.26.12-trixie AS build
 WORKDIR /src
 COPY go.* ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/notifyd ./cmd/notifyd
+# The release this image is, for the startup log and notify_build_info: docker build --build-arg VERSION=v1.2.3.
+# Without it the Go command names the build from the checkout's tag or commit.
+ARG VERSION=""
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.linkedVersion=${VERSION}" -o /out/notifyd ./cmd/notifyd
 
 FROM gcr.io/distroless/static-debian13:nonroot
 WORKDIR /
 COPY --from=build /out/notifyd /notifyd
-COPY --from=build /src/migrations /migrations
-# The migrations are applied by the database's first boot (deploy/initdb), not by this process.
+# The migrations are embedded in the binary: `notifyd migrate` applies them.
 USER nonroot:nonroot
 EXPOSE 8080 9090
 # 8080 REST (recipient-facing), 9090 gRPC (producer-facing).

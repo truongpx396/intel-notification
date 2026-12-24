@@ -18,11 +18,12 @@ func validConfig() Config {
 		StoreDSN: "postgres://owner@db/notify",
 		RedisURL: "redis://cache:6379",
 
-		Shards:       8,
-		ClaimLease:   2 * time.Minute,
-		ClaimBatch:   50,
-		PollInterval: time.Second,
-		ListenNotify: true,
+		Shards:              8,
+		ClaimLease:          2 * time.Minute,
+		ClaimBatch:          50,
+		DispatchConcurrency: 7,
+		PollInterval:        time.Second,
+		ListenNotify:        true,
 
 		MaxAttempts:    3,
 		BackoffBase:    5 * time.Second,
@@ -31,9 +32,9 @@ func validConfig() Config {
 		IdempotencyWindow: 48 * time.Hour,
 		PreCheckTTL:       12 * time.Hour,
 
-		RetentionWindow:      24 * time.Hour,
-		DeliveryLogRetention: 12 * time.Hour,
-		DeadLetterRetention:  6 * time.Hour,
+		RetentionWindow:      60 * 24 * time.Hour,
+		DeliveryLogRetention: 10 * 24 * time.Hour,
+		DeadLetterRetention:  9 * 24 * time.Hour,
 
 		DigestMax:           20,
 		UnreadCap:           9,
@@ -108,8 +109,13 @@ func TestConfigValidate(t *testing.T) {
 		// effective config has already applied.
 		{"Shards below 1", func() Config { c := validConfig(); c.Shards = -1; return c }, []string{"Shards"}, ""},
 		{"Shards of exactly 1", func() Config { c := validConfig(); c.Shards = 1; return c }, nil, "one shard is a valid, if unparallel, setting"},
+		{"Shards at the largest a shard can name", func() Config { c := validConfig(); c.Shards = 32767; return c }, nil, ""},
+		{"Shards over what a shard can name", func() Config { c := validConfig(); c.Shards = 32768; return c }, []string{"Shards"},
+			"a shard is a smallint: shard 32768 would be shard -32768, which nothing claims"},
 		{"ClaimBatch below 1", func() Config { c := validConfig(); c.ClaimBatch = -1; return c }, []string{"ClaimBatch"}, ""},
 		{"ClaimBatch of exactly 1", func() Config { c := validConfig(); c.ClaimBatch = 1; return c }, nil, ""},
+		{"DispatchConcurrency below 1", func() Config { c := validConfig(); c.DispatchConcurrency = -1; return c }, []string{"DispatchConcurrency"}, ""},
+		{"DispatchConcurrency of exactly 1", func() Config { c := validConfig(); c.DispatchConcurrency = 1; return c }, nil, "one delivery at a time is valid"},
 		{"MaxAttempts below 1", func() Config { c := validConfig(); c.MaxAttempts = -1; return c }, []string{"MaxAttempts"}, ""},
 		{"MaxAttempts of exactly 1", func() Config { c := validConfig(); c.MaxAttempts = 1; return c }, nil, "no retries, but a delivery is still attempted"},
 		{"DigestMax below 1", func() Config { c := validConfig(); c.DigestMax = -1; return c }, []string{"DigestMax"}, ""},
@@ -124,6 +130,54 @@ func TestConfigValidate(t *testing.T) {
 		{"ClaimLease of one nanosecond", func() Config { c := validConfig(); c.ClaimLease = time.Nanosecond; return c }, nil, "positive is the whole rule"},
 		{"PollInterval below zero", func() Config { c := validConfig(); c.PollInterval = -time.Nanosecond; return c }, []string{"PollInterval"}, ""},
 		{"PollInterval of one nanosecond", func() Config { c := validConfig(); c.PollInterval = time.Nanosecond; return c }, nil, ""},
+
+		{"BackoffBase below zero", func() Config { c := validConfig(); c.BackoffBase = -time.Second; return c }, []string{"BackoffBase"}, ""},
+		{"both backoffs below zero",
+			func() Config {
+				c := validConfig()
+				c.BackoffBase, c.BackoffCeiling = -2*time.Second, -time.Second
+				return c
+			},
+			[]string{"BackoffBase", "BackoffCeiling"}, "a ceiling above a negative base is still no interval"},
+		{"PreCheckTTL below zero", func() Config { c := validConfig(); c.PreCheckTTL = -time.Second; return c }, []string{"PreCheckTTL"}, ""},
+
+		// Retention (R-22). The job retires every partition older than now less the window, so a
+		// window in the past's direction of zero takes every past month with it.
+		{"RetentionWindow below zero", func() Config { c := validConfig(); c.RetentionWindow = -90 * 24 * time.Hour; return c },
+			[]string{"RetentionWindow"}, "the cutoff would be in the future"},
+		{"DeliveryLogRetention below zero", func() Config { c := validConfig(); c.DeliveryLogRetention = -time.Hour; return c },
+			[]string{"DeliveryLogRetention"}, ""},
+		{"DeadLetterRetention below zero", func() Config { c := validConfig(); c.DeadLetterRetention = -time.Hour; return c },
+			[]string{"DeadLetterRetention"}, ""},
+		{"90h typed for 90 days", func() Config { c := validConfig(); c.RetentionWindow = 90 * time.Hour; return c },
+			[]string{"RetentionWindow"}, "an inbox kept for days, not months, is a typing error that deletes"},
+		{"RetentionWindow just under a month", func() Config { c := validConfig(); c.RetentionWindow = 30*24*time.Hour - 1; return c },
+			[]string{"RetentionWindow"}, ""},
+		{"RetentionWindow of a month", func() Config { c := validConfig(); c.RetentionWindow = 30 * 24 * time.Hour; return c }, nil, "the floor"},
+		{"RetentionWindow under a long IdempotencyWindow",
+			func() Config {
+				c := validConfig()
+				c.IdempotencyWindow = 45 * 24 * time.Hour
+				c.RetentionWindow = 45*24*time.Hour - 1
+				c.DeliveryLogRetention, c.DeadLetterRetention = c.IdempotencyWindow, c.IdempotencyWindow
+				return c
+			},
+			[]string{"RetentionWindow"}, "a replay answers with the first notification, which must still be there"},
+		{"DeliveryLogRetention under the IdempotencyWindow",
+			func() Config { c := validConfig(); c.DeliveryLogRetention = c.IdempotencyWindow - 1; return c },
+			[]string{"DeliveryLogRetention"}, "Status of a notification a key still guards would find no history"},
+		{"DeliveryLogRetention at the IdempotencyWindow",
+			func() Config { c := validConfig(); c.DeliveryLogRetention = c.IdempotencyWindow; return c }, nil, ""},
+		{"DeadLetterRetention under the IdempotencyWindow",
+			func() Config { c := validConfig(); c.DeadLetterRetention = c.IdempotencyWindow - 1; return c },
+			[]string{"DeadLetterRetention"}, ""},
+		{"DeadLetterRetention at the IdempotencyWindow",
+			func() Config { c := validConfig(); c.DeadLetterRetention = c.IdempotencyWindow; return c }, nil, ""},
+		{"BackoffCeiling over the IdempotencyWindow",
+			func() Config { c := validConfig(); c.BackoffCeiling = c.IdempotencyWindow + 1; return c },
+			[]string{"BackoffCeiling"}, "a retry would come after the key stopped guarding the notification"},
+		{"BackoffCeiling at the IdempotencyWindow",
+			func() Config { c := validConfig(); c.BackoffCeiling = c.IdempotencyWindow; return c }, nil, ""},
 
 		// BackoffCeiling < BackoffBase.
 		{"ceiling one nanosecond under the base",
@@ -259,6 +313,7 @@ func TestConfigWithDefaults(t *testing.T) {
 		Shards:               16,
 		ClaimLease:           5 * time.Minute,
 		ClaimBatch:           100,
+		DispatchConcurrency:  100,
 		PollInterval:         500 * time.Millisecond,
 		ListenNotify:         false,
 		MaxAttempts:          5,
@@ -329,4 +384,13 @@ func TestConfigDefaultsAreAppliedToACopy(t *testing.T) {
 
 func realmOf(n int) domain.Realm {
 	return domain.Realm(strings.Repeat("a", n))
+}
+
+// R-13. The dispatcher's workers default to a batch, so a default deployment sends no more at once than
+// it did.
+func TestTheDispatchConcurrencyDefaultsToTheClaimBatch(t *testing.T) {
+	t.Parallel()
+	if c := (Config{ClaimBatch: 40}).WithDefaults(); c.DispatchConcurrency != 40 {
+		t.Errorf("DispatchConcurrency = %d, want the ClaimBatch of 40", c.DispatchConcurrency)
+	}
 }

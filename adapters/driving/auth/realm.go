@@ -12,6 +12,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -35,6 +37,7 @@ type Option func(*options)
 type options struct {
 	onDenied func(principal string)
 	onFault  func(error)
+	public   []string // "/service/" prefixes that need no principal
 }
 
 // WithDenied is told the principal of every call refused for having no binding, so an operator can see
@@ -44,6 +47,22 @@ func WithDenied(f func(principal string)) Option { return func(o *options) { o.o
 // WithFault is given every error a PrincipalFunc returned for a credential that was presented and was
 // not good, which the caller is shown only as "unauthenticated".
 func WithFault(f func(error)) Option { return func(o *options) { o.onFault = f } }
+
+// WithPublicServices answers every method of the named services (by their full name, such as
+// grpc.health.v1.Health) without asking who calls: such a call carries no realm, so only a service that
+// reads none may be named.
+func WithPublicServices(names ...string) Option {
+	return func(o *options) {
+		for _, n := range names {
+			o.public = append(o.public, "/"+n+"/")
+		}
+	}
+}
+
+// isPublic reports whether method belongs to a service that needs no principal.
+func (o *options) isPublic(method string) bool {
+	return slices.ContainsFunc(o.public, func(p string) bool { return strings.HasPrefix(method, p) })
+}
 
 // RealmInterceptors returns the unary and stream interceptors that derive each call's realm from its
 // principal through bindings and put it in the call's context. A call with no credentials is
@@ -71,14 +90,20 @@ func RealmInterceptors(b domain.RealmBindings, principal PrincipalFunc, opts ...
 		}
 		return context.WithValue(ctx, realmKey{}, realm), nil
 	}
-	unary := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+	unary := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+		if o.isPublic(info.FullMethod) {
+			return h(ctx, req)
+		}
 		ctx, err := derive(ctx)
 		if err != nil {
 			return nil, err
 		}
 		return h(ctx, req)
 	}
-	stream := func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, h grpc.StreamHandler) error {
+	stream := func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, h grpc.StreamHandler) error {
+		if o.isPublic(info.FullMethod) {
+			return h(srv, ss)
+		}
 		ctx, err := derive(ss.Context())
 		if err != nil {
 			return err

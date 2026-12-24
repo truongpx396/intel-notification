@@ -1,6 +1,9 @@
 package domain
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // Sentinel errors a caller can match with errors.Is. They are the contract's:
 // the ports document which method returns which.
@@ -68,3 +71,15 @@ var (
 	// error that does not wrap it is an infrastructure fault, which is Retry.
 	ErrPermanent = errors.New("notify: the fault is permanent; retrying cannot fix it")
 )
+
+// RowError is a refusal of one row of a set that is applied whole, so none of it was: Row is the index of the
+// first row refused, and Err why.
+type RowError struct {
+	Row int
+	Err error
+}
+
+func (e *RowError) Error() string { return fmt.Sprintf("row %d: %v", e.Row, e.Err) }
+
+// Unwrap returns why the row was refused.
+func (e *RowError) Unwrap() error { return e.Err }

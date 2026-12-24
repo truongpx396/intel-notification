@@ -1334,7 +1334,7 @@ that lists no red task has no test scheduled.
 
 | Criterion | Proven by | Written (red) in |
 |---|---|---|
-| NS-001 recipient scoping | schema tests 4, 5 and 14 (`make verify-schema`); `StoreContract` (same id in two tenants, read as owner); `NotifierContract`; `StreamIsolationContract`; the `isolation` and `stream` Playwright specs | T005 (done), T020 (done), T024 (done), T028 (done), T047 (done), T047a (done) |
+| NS-001 recipient scoping | schema tests 4, 5, 14 and 16 (`make verify-schema`); `StoreContract` (same id in two tenants, read as owner); `NotifierContract`; `StreamIsolationContract`; the `isolation` and `stream` Playwright specs | T005 (done), T020 (done), T024 (done), T028 (done), T047 (done), T047a (done) |
 | NS-002 exactly once, per channel | schema tests 3 and 15 (`make verify-schema`); `StoreContract` and `NotifierContract` replay cases; `ChannelContract` at each declared `Dedup` | T005 (done), T020 (done), T024 (done), T029 (done) |
 | NS-003 no delivery lost to a crash | `StoreContract` crash after commit; `DispatcherContract` at every crash point | T020 (done), T033 (done) |
 | NS-004 in-app under 5 s at p95 | the `stream` Playwright spec (arrives without a reload); the load test | T047a (done), T055 |
@@ -1356,7 +1356,7 @@ construction or by a gate and no task adds a behaviour test for it.
 | Requirement | Proven by | Written (red) in |
 |---|---|---|
 | NR-001 durable record | schema tests; the record exists with every channel disabled | T005 (done), T021 (done), T024 (done) |
-| NR-002 idempotency key and window | `StoreContract` and `NotifierContract` replay cases; `Config.Validate` window floor; `IdemKey` bounds | T009 (done), T014 (done), T020 (done), T022a (done), T024 (done) |
+| NR-002 idempotency key and window | `StoreContract` and `NotifierContract` replay cases; `Config.Validate` window floor; `IdemKey` bounds; a reused key says so (D68: `NotifierContract`, `TestAReplayThatSaysSomethingElseSaysSo`) | T009 (done), T014 (done), T020 (done), T022a (done), T024 (done) |
 | NR-003 one transaction | `StoreContract` failure after each statement; `NotifyTx` rollback | T020 (done), T024 (done) |
 | NR-004 claim, lease, fence; pre-check after commit | the queue's integration suite; `DispatcherContract` crash points; pre-check tests | T016 (done), T023 (done), T022a (done), T024 (done), T033 (done) |
 | NR-005 channel idempotency at its declared level | frozen delivery-key vector; `ChannelContract`; per-channel tests | T008 (done), T025 (done), T026 (done), T027 (done), T029 (done) |
@@ -1374,10 +1374,10 @@ construction or by a gate and no task adds a behaviour test for it.
 | NR-017 a topic is a registration | topics integration table, no migration | T048 (done) |
 | NR-018 re-anchoring identity is a host binding | structural: `Identity` is opaque strings with frozen vectors; `domain` imports nothing | T007 (done), T053 (done) |
 | NR-019 copy only through the template seam | template golden files; restricted function map; locale fallback; inbox render at read time | T017a (done), T026 (done), T048 (done) |
-| NR-020 resumable paged broadcast | crash between pages and inside a page (`TestACrashBetweenPagesResumesAtTheNextPage`, `TestACrashInsideAPageRollsTheWholePageBackAndTheNextWorkerRedoesIt`); a retried broadcast (`TestARetriedBroadcastDoubleNotifiesNobody`); deterministic member keys, frozen and checked by the store on every page; the inline limit; the lease-token fence | T042a (done), T042 (done) |
+| NR-020 resumable paged broadcast | crash between pages and inside a page (`TestACrashBetweenPagesResumesAtTheNextPage`, `TestACrashInsideAPageRollsTheWholePageBackAndTheNextWorkerRedoesIt`); a retried broadcast (`TestARetriedBroadcastDoubleNotifiesNobody`); deterministic member keys, frozen and checked by the store on every page; the inline limit; the lease-token fence; broadcasts take turns (`TestPendingBroadcastsTakeTurnsAPageAtATime`, [D64](design-decisions.md#d64)) | T042a (done), T042 (done) |
 | NR-021 stable shard, changeable count | shard vectors; `RehomeShards` integration test | T010 (done), T016 (done) |
 | NR-022 bounded growth, metadata retirement | `TestEnsurePartitions`; retention with a dead letter outstanding and with a pending delivery; no row deleted on the way to a retirement (a `DELETE` witness, in place of `n_tup_del`); the jobs' cutoffs (`TestRetentionRetiresEachTableAtItsOwnWindow`, `TestTheExpiriesCutAtTheIdempotencyWindowInBatches`); that the `DELETE` witness can fire (`TestTheRetirementWitnessRecordsADeletion`) | T006 (done), T038, T039 |
-| NR-023 quota defers and moves the backlog | `TestDeferTenantChannel`; `QuotaContract` and the `channel_quotas` table; noisy-neighbour test | T016 (done), T036 (done), T037 (done) |
+| NR-023 quota defers and moves the backlog | `TestDeferTenantChannel`; `QuotaContract` and the `channel_quotas` table; noisy-neighbour test; `TestAUnitIsSpentOnlyByASendTheProviderAnswersForGood` and `TestRetriesLeaveTheBudgetUnchanged` ([D63](design-decisions.md#d63)) | T016 (done), T036 (done), T037 (done) |
 | NR-024 bounded unread count; nudge only | inbox cap table; in-app payload; stream keys | T017 (done), T025 (done), T028 (done) |
 | NR-025 library and service, identical semantics | `NotifierContract` in-process and over gRPC; producer scenario | T043 (done), T047 (done), T051 (done) |
 | NR-026 no host import | `go-arch-lint` and `depguard`; the no-host CI job | T053 (done), T054 (done) |

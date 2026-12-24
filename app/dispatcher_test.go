@@ -31,22 +31,28 @@ type loopQueue struct {
 	ports.Queue
 	shards int
 
-	mu       sync.Mutex
-	calls    []loopCall
-	script   func(pass int, shard domain.Shard) ([]domain.Claim, error)
-	onClaim  func()
-	finished []domain.Finish
+	mu      sync.Mutex
+	calls   []loopCall
+	script  func(pass int, shard domain.Shard) ([]domain.Claim, error)
+	onClaim func()
+	// finishHook is called before a Finish is recorded, outside the lock: it may block, to hold a delivery in flight.
+	finishHook func(domain.Claim)
+	finishErr  error // what every Finish answers
+	finished   []domain.Finish
+	retried    []string // each retry's last error
+	deferred   []string // each deferral's reason
 }
 
 type loopCall struct {
 	at    time.Time
 	shard domain.Shard
+	max   int
 }
 
-func (q *loopQueue) Claim(_ context.Context, shard domain.Shard, _ int, _ time.Duration) ([]domain.Claim, error) {
+func (q *loopQueue) Claim(_ context.Context, shard domain.Shard, max int, _ time.Duration) ([]domain.Claim, error) {
 	q.mu.Lock()
 	idx := len(q.calls)
-	q.calls = append(q.calls, loopCall{at: time.Now(), shard: shard})
+	q.calls = append(q.calls, loopCall{at: time.Now(), shard: shard, max: max})
 	script, onClaim := q.script, q.onClaim
 	q.mu.Unlock()
 	if onClaim != nil {
@@ -55,14 +61,42 @@ func (q *loopQueue) Claim(_ context.Context, shard domain.Shard, _ int, _ time.D
 	if script == nil {
 		return nil, nil
 	}
-	return script(idx/q.shards, shard)
+	claims, err := script(idx/q.shards, shard)
+	return claims[:min(len(claims), max)], err // a queue never returns more than it is asked for
 }
 
-func (q *loopQueue) Finish(_ context.Context, _ domain.Claim, f domain.Finish) (bool, error) {
+func (q *loopQueue) Finish(_ context.Context, c domain.Claim, f domain.Finish) (bool, error) {
+	q.mu.Lock()
+	hook := q.finishHook
+	q.mu.Unlock()
+	if hook != nil {
+		hook(c)
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.finishErr != nil {
+		return false, q.finishErr
+	}
 	q.finished = append(q.finished, f)
 	return true, nil
+}
+
+func (q *loopQueue) Retry(_ context.Context, _ domain.Claim, _ time.Time, lastError string) (bool, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.retried = append(q.retried, lastError)
+	return true, nil
+}
+
+func (q *loopQueue) Defer(_ context.Context, _ domain.Claim, _ time.Time, reason string) (bool, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.deferred = append(q.deferred, reason)
+	return true, nil
+}
+
+func (q *loopQueue) DeferTenantChannel(context.Context, domain.Realm, domain.Tenant, domain.ChannelKind, time.Time) (int, error) {
+	return 0, nil
 }
 
 // passTimes is the instant each pass began: the time of its first claim. A pass
@@ -647,9 +681,11 @@ func TestListenNotifyWakesAnIdleDispatcherWhenOn(t *testing.T) {
 // fails to start, or that ends, leaves the dispatcher polling, and the handler hears.
 func TestAListenerThatFailsOrEndsLeavesTheDispatcherPolling(t *testing.T) {
 	t.Parallel()
-	cases := map[string]func(*listenSource){
-		"cannot start": func(l *listenSource) { l.err = errors.New("LISTEN refused") },
-		"ends":         func(l *listenSource) { close(l.ch) },
+	cases := map[string]func() ports.WakeSource{
+		"cannot start": func() ports.WakeSource { return &listenSource{err: errors.New("LISTEN refused")} },
+		"ends and cannot start again": func() ports.WakeSource {
+			return &onceSource{}
+		},
 	}
 	for name, setup := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -657,9 +693,7 @@ func TestAListenerThatFailsOrEndsLeavesTheDispatcherPolling(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newLoopFx(t)
 				f.cfg.ListenNotify = true
-				src := &listenSource{ch: make(chan struct{}, 1)}
-				setup(src)
-				f.deps.Listener = src
+				f.deps.Listener = setup()
 				stop := run(t, f.build())
 				time.Sleep(2 * time.Second)
 				_ = stop()
@@ -675,4 +709,165 @@ func TestAListenerThatFailsOrEndsLeavesTheDispatcherPolling(t *testing.T) {
 			})
 		})
 	}
+}
+
+// onceSource opens one session, which has already ended, and refuses every one after it.
+type onceSource struct{ opened atomic.Bool }
+
+func (s *onceSource) Listen(context.Context) (<-chan struct{}, error) {
+	if s.opened.Swap(true) {
+		return nil, errors.New("LISTEN refused")
+	}
+	ch := make(chan struct{})
+	close(ch)
+	return ch, nil
+}
+
+// R-02: each delivery the dispatcher ends is counted by its channel and outcome, and
+// each claim is timed, so an operator can see what a worker does and how long the
+// database takes to hand it work.
+func TestTheDispatcherCountsItsDeliveriesAndTimesItsClaims(t *testing.T) {
+	t.Parallel()
+	f := newLoopFx(t)
+	metrics := notifytest.NewMetrics()
+	f.deps.Metrics = metrics
+	f.q.onClaim = func() { f.clock.Advance(7 * time.Millisecond) }
+	f.q.script = func(int, domain.Shard) ([]domain.Claim, error) {
+		return []domain.Claim{expiredClaim("a", f.clock)}, nil
+	}
+	d := f.build()
+
+	if n, err := d.Drain(t.Context(), 0, 1); err != nil || n != 1 {
+		t.Fatalf("Drain = %d, %v", n, err)
+	}
+	if n := metrics.CountWith(domain.MetricDeliveries, map[string]string{domain.LabelChannel: "email", domain.LabelOutcome: "expired"}); n != 1 {
+		t.Errorf("%d deliveries counted as expired on email, want 1", n)
+	}
+	observed := metrics.Observed(domain.MetricClaimDuration)
+	if len(observed) != 1 || observed[0].Duration != 7*time.Millisecond {
+		t.Errorf("claim durations = %+v, want one of 7ms", observed)
+	}
+}
+
+// claimedIDs are the claims the queue was told the end of, by notification.
+func (q *loopQueue) finishedCount() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.finished)
+}
+
+// R-13. A delivery that takes long holds its own place among the workers and nothing else: the other shards
+// are claimed and their deliveries handled meanwhile.
+func TestRunDoesNotWaitForASlowDeliveryBeforeClaimingOn(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newLoopFx(t)
+		release := make(chan struct{})
+		f.q.finishHook = func(c domain.Claim) {
+			if c.Entry.ID == "slow" {
+				<-release
+			}
+		}
+		f.q.script = func(pass int, shard domain.Shard) ([]domain.Claim, error) {
+			switch {
+			case pass == 0 && shard == 0:
+				return []domain.Claim{expiredClaim("slow", f.clock)}, nil
+			case pass == 0 && shard == 1:
+				return []domain.Claim{expiredClaim("quick", f.clock)}, nil
+			case pass == 1 && shard == 2:
+				return []domain.Claim{expiredClaim("later", f.clock)}, nil
+			}
+			return nil, nil
+		}
+		stop := run(t, f.build())
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if n := f.q.finishedCount(); n != 2 {
+			t.Errorf("%d deliveries ended while one was slow, want the other 2", n)
+		}
+
+		// Stopping waits for the delivery in flight: it is finished and recorded.
+		stopped := make(chan error, 1)
+		go func() { stopped <- stop() }()
+		synctest.Wait()
+		select {
+		case <-stopped:
+			t.Error("Run returned with a delivery in flight")
+		default:
+		}
+		close(release)
+		if err := <-stopped; err != nil {
+			t.Errorf("Run = %v, want nil", err)
+		}
+		if n := f.q.finishedCount(); n != 3 {
+			t.Errorf("%d deliveries ended once stopped, want 3", n)
+		}
+	})
+}
+
+// The workers are bounded: with all of them busy nothing more is claimed, and a claim asks for no more
+// than there are workers free.
+func TestRunClaimsNoMoreThanItsWorkersCanTake(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newLoopFx(t)
+		f.cfg.ClaimBatch, f.cfg.DispatchConcurrency = 10, 3
+		release := make(chan struct{}, 10)
+		f.q.finishHook = func(domain.Claim) { <-release }
+		f.q.script = func(pass int, shard domain.Shard) ([]domain.Claim, error) {
+			if pass == 0 && shard == 0 {
+				return []domain.Claim{expiredClaim("a", f.clock), expiredClaim("b", f.clock), expiredClaim("c", f.clock)}, nil
+			}
+			return nil, nil
+		}
+		stop := run(t, f.build())
+		time.Sleep(time.Second)
+		synctest.Wait()
+		f.q.mu.Lock()
+		calls := slices.Clone(f.q.calls)
+		f.q.mu.Unlock()
+		if len(calls) != 1 || calls[0].max != 3 {
+			t.Errorf("claims with every worker busy = %+v, want the one, for 3", calls)
+		}
+		release <- struct{}{}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		f.q.mu.Lock()
+		calls = slices.Clone(f.q.calls)
+		f.q.mu.Unlock()
+		if len(calls) < 2 || calls[1].max != 1 || calls[1].shard != 1 {
+			t.Errorf("claims once a worker was free = %+v, want the next shard asked for 1", calls)
+		}
+		release <- struct{}{}
+		release <- struct{}{}
+		_ = stop()
+	})
+}
+
+// A database that takes claims and cannot record outcomes is not drained into leases: a pass whose writes
+// fail counts as idle, however full it was.
+func TestRunBacksOffWhenOutcomesCannotBeWritten(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newLoopFx(t)
+		f.q.finishErr = errors.New("the database is read only")
+		f.q.script = func(pass int, shard domain.Shard) ([]domain.Claim, error) {
+			// A full batch every pass, for long enough to see the wait: a loop that did not back off would
+			// run through them at once, and the bound makes that a failure and not a hang.
+			if shard == 0 && pass < 50 {
+				return []domain.Claim{expiredClaim("a", f.clock), expiredClaim("b", f.clock)}, nil
+			}
+			return nil, nil
+		}
+		stop := run(t, f.build())
+		time.Sleep(100 * time.Millisecond)
+		_ = stop()
+		got := gaps(f.q.passTimes())
+		if len(got) < 3 || got[1] < 10*time.Millisecond || got[2] <= got[1] {
+			t.Fatalf("gaps = %v, want the wait to grow while nothing can be recorded", got)
+		}
+		if len(f.errs.all()) == 0 {
+			t.Error("a write that failed was not reported")
+		}
+	})
 }

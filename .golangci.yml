@@ -27,6 +27,11 @@ linters:
     - paralleltest # every test and subtest calls t.Parallel() (docs/testing.md)
     - tparallel    # ...and calls it correctly, so subtests actually run in parallel
     - thelper      # test helpers call t.Helper(), so failures point at the caller
+    - gosec         # security checks
+    - noctx         # a request or a connection made without a context cannot be cancelled
+    - rowserrcheck  # rows.Err() after the loop, or a cut-off result reads as a whole one
+    - sqlclosecheck # rows and statements are closed
+    - gocritic      # the diagnostic checks
 
   settings:
     depguard:
@@ -84,6 +89,10 @@ linters:
             - pkg: "github.com/testcontainers"
               desc: "Testcontainers belongs to integration tests, internal/pgtest and internal/redistest"
 
+    gocritic:
+      enabled-tags:
+        - diagnostic
+
     paralleltest:
       # Table-driven subtests must be parallel too, not only top-level tests.
       ignore-missing-subtests: false
@@ -92,6 +101,10 @@ linters:
     rules:
       - path: _test\.go
         linters: [errcheck, bodyclose]
+      # Test code, the test kit included. Its "credentials" are fixtures and its small RSA key is there to be
+      # refused, and a listener or a request in it ends with the test whether or not a context reaches it.
+      - path: (_test\.go$|^internal/(notifytest|pgtest|redistest)/)
+        linters: [gosec, noctx]
 
 formatters:
   enable:

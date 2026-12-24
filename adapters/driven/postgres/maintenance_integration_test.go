@@ -4,13 +4,16 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/truongpx396/intel-notification/domain"
@@ -263,7 +266,7 @@ func TestRehomeShards(t *testing.T) {
 	for shard := range domain.Shard(16) {
 		e.enqueue(row{id: id, notification: nid, shard: shard, channel: "c" + string(rune('a'+shard))})
 	}
-	if _, err := e.s.AppendDigest(t.Context(), domain.DigestMember{Identity: id, Topic: "t",
+	if _, err := e.s.AppendDigest(t.Context(), domain.DigestMember{Identity: id, Topic: "t", NotificationCreatedAt: fixtureDay,
 		Channel: "email", Shard: 12, NotificationID: nid}, time.Hour, 10); err != nil {
 		t.Fatal(err)
 	}
@@ -1045,5 +1048,178 @@ func TestDatabaseConditionsCountsTheWALAndTheCheckpointsItsWritesCause(t *testin
 				before.CheckpointsRequested)
 		case <-time.After(50 * time.Millisecond):
 		}
+	}
+}
+
+// R-02: the queue's depth is read per shard, for the gauge an operator watches a backlog by.
+// A shard with nothing waiting is absent.
+func TestQueueDepthIsReadPerShard(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	for _, shard := range []int{4, 4, 1} {
+		if _, err := e.db.Admin.Exec(t.Context(), `
+INSERT INTO notification_outbox (digest_id, realm, tenant_kind, tenant_id, recipient_kind, recipient_id, topic, channel, shard)
+VALUES (gen_random_uuid(), 'aisat', 'workspace', 'w1', 'user', 'u1', 't', 'email', $1)`, shard); err != nil {
+			t.Fatal(err)
+		}
+	}
+	depth, err := e.storeWith().QueueDepth(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[domain.Shard]int64{1: 1, 4: 2}
+	if !maps.Equal(depth, want) {
+		t.Fatalf("QueueDepth = %v, want %v", depth, want)
+	}
+}
+
+// D35. An inline broadcast list names every one of its recipients, and erasure removes the
+// one it is asked about from it. The expander pages that list by offset, so the offset is
+// moved back by what was removed before it, and a page in flight loses its lease: it was
+// read from the list as it was.
+func TestEraseRemovesTheRecipientFromBroadcastLists(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	ctx := t.Context()
+	rec := func(id string) domain.Recipient { return domain.Recipient{Kind: "user", ID: id} }
+	list := []domain.Recipient{rec("u1"), rec("u9"), rec("u2"), rec("u3"), rec("u4")}
+	for _, b := range []struct{ tenant, key string }{{"w1", "live"}, {"w2", "other-tenant"}} {
+		if _, err := e.s.CreateBroadcast(ctx, "aisat", domain.BroadcastRequest{
+			Tenant: domain.Tenant{Kind: "workspace", ID: b.tenant}, Recipients: list, Topic: "t", IdemKey: b.key,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// One page of w1's broadcast is in flight, having started at offset 2 of the list.
+	if _, err := e.db.Admin.Exec(ctx, `UPDATE notification_broadcasts SET cursor = '2' WHERE idem_key = 'live'`); err != nil {
+		t.Fatal(err)
+	}
+	job, err := e.s.LeaseBroadcast(ctx, time.Hour)
+	if err != nil || job == nil || job.Request.IdemKey != "live" {
+		t.Fatalf("LeaseBroadcast = %+v, %v", job, err)
+	}
+
+	counts, err := e.s.Erase(ctx, ident("w1", "u9"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts["notification_broadcasts"] != 1 {
+		t.Errorf("erasure reported %d broadcasts rewritten, want 1", counts["notification_broadcasts"])
+	}
+	var ids, cursor, otherTenant string
+	read := `SELECT string_agg(r ->> 'id', ',' ORDER BY n), b.cursor FROM notification_broadcasts b,
+                    jsonb_array_elements(b.recipients) WITH ORDINALITY x(r, n)
+              WHERE b.idem_key = $1 GROUP BY b.cursor`
+	if err := e.db.Admin.QueryRow(ctx, read, "live").Scan(&ids, &cursor); err != nil {
+		t.Fatal(err)
+	}
+	if ids != "u1,u2,u3,u4" {
+		t.Errorf("recipients = %q, want u9 gone and the order kept", ids)
+	}
+	if cursor != "1" {
+		t.Errorf("cursor = %q, want 1: the offset of u2, where the page in flight began", cursor)
+	}
+	if err := e.db.Admin.QueryRow(ctx, read, "other-tenant").Scan(&otherTenant, &cursor); err != nil {
+		t.Fatal(err)
+	}
+	if otherTenant != "u1,u9,u2,u3,u4" {
+		t.Errorf("the other tenant's list = %q: erasing w1's u9 reached into w2", otherTenant)
+	}
+	if err := e.s.CommitBroadcastPage(ctx, *job, nil, "4", false); !errors.Is(err, domain.ErrBroadcastLeaseLost) {
+		t.Errorf("committing the page that was in flight = %v, want ErrBroadcastLeaseLost: it was read from the list that named u9", err)
+	}
+}
+
+// D35. A broadcast that is complete has no further use for its list, so it is not kept until
+// the row expires.
+func TestACompletedBroadcastKeepsNoRecipients(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	ctx := t.Context()
+	if _, err := e.s.CreateBroadcast(ctx, "aisat", domain.BroadcastRequest{
+		Tenant: domain.Tenant{Kind: "workspace", ID: "w1"}, Topic: "t", IdemKey: "done",
+		Recipients: []domain.Recipient{{Kind: "user", ID: "u1"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := e.s.LeaseBroadcast(ctx, time.Hour)
+	if err != nil || job == nil {
+		t.Fatalf("LeaseBroadcast = %+v, %v", job, err)
+	}
+	if err := e.s.CommitBroadcastPage(ctx, *job, nil, "1", true); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.count(`SELECT jsonb_array_length(recipients) FROM notification_broadcasts WHERE idem_key = 'done'`); n != 0 {
+		t.Errorf("%d recipients kept on a completed broadcast, want none", n)
+	}
+}
+
+// D35. A message the bus gave up on names a person in its body. When the body can be read
+// that far, the dead letter carries them, and erasure removes it.
+func TestEraseRemovesPoisonThatNamesTheRecipient(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	ctx := t.Context()
+	poison := func(key, recipient string) domain.PoisonMessage {
+		return domain.PoisonMessage{
+			Realm: "aisat", Key: key, Subject: "notify.ingest.aisat.0123456789abcdef", Reason: "idem_key is required", Attempts: 1,
+			Body:   []byte(`{"tenant":{"kind":"workspace","id":"w1"},"recipient":{"kind":"user","id":"` + recipient + `"}}`),
+			Tenant: domain.Tenant{Kind: "workspace", ID: "w1"}, Recipient: domain.Recipient{Kind: "user", ID: recipient},
+		}
+	}
+	for _, m := range []domain.PoisonMessage{poison("NOTIFY:1", "u9"), poison("NOTIFY:2", "u1")} {
+		if err := e.s.RecordPoison(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	counts, err := e.s.Erase(ctx, ident("w1", "u9"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts["dead_letters"] != 1 {
+		t.Errorf("erasure reported %d dead letters, want 1", counts["dead_letters"])
+	}
+	if n := e.count(`SELECT count(*) FROM dead_letters WHERE payload::text LIKE '%u9%' OR recipient_id = 'u9'`); n != 0 {
+		t.Errorf("%d dead letters still name u9", n)
+	}
+	if n := e.count(`SELECT count(*) FROM dead_letters WHERE recipient_id = 'u1'`); n != 1 {
+		t.Errorf("%d dead letters of u1, want the 1 it was not asked to erase", n)
+	}
+}
+
+// R-18, D65. Only partitions need an owner: a store that serves as a role which owns nothing makes and drops
+// them through the owner's pool, and everything it writes, into a month made after it was granted anything,
+// the application role may write.
+func TestPartitionsAreMadeAndDroppedAsTheOwner(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	ctx := t.Context()
+	at := time.Date(2031, 3, 15, 0, 0, 0, 0, time.UTC)
+	alone := New(e.db.App, WithClock(e.clock))
+	var pgErr *pgconn.PgError
+	if _, err := alone.EnsurePartitions(ctx, at, 1); !errors.As(err, &pgErr) || pgErr.Code != "42501" {
+		t.Fatalf("EnsurePartitions with the application role's pool alone = %v, want it refused (42501): it owns nothing", err)
+	}
+	serving := New(e.db.App, WithClock(e.clock), WithOwnerPool(e.db.Owner))
+	created, err := serving.EnsurePartitions(ctx, at, 1)
+	if err != nil || len(created) != 3 {
+		t.Fatalf("EnsurePartitions = %v, %v, want the three partitions of March 2031", created, err)
+	}
+	e.clock.Set(at)
+	id := ident("w1", "ada")
+	n := domain.Notification{Tenant: id.Tenant, Recipient: id.Recipient, Topic: "t", IdemKey: "k1", Title: "hi", Priority: domain.PriorityInfo}
+	if _, err := serving.PersistAndEnqueue(ctx, nil, id, n, planOf(0, immediate("in_app"))); err != nil {
+		t.Fatalf("a notification in a new month, as the application role = %v, want it written", err)
+	}
+	for _, table := range []string{"notifications_2031m03", "notification_deliveries_2031m03", "dead_letters_2031m03"} {
+		var may bool
+		if err := e.db.Admin.QueryRow(ctx, `SELECT has_table_privilege('notify_app', $1, 'SELECT, INSERT, UPDATE, DELETE')`, table).Scan(&may); err != nil || !may {
+			t.Errorf("%s: the application role may read and write it = %v, %v, want true", table, may, err)
+		}
+	}
+	e.clock.Set(time.Date(2031, 6, 1, 0, 0, 0, 0, time.UTC))
+	retired, err := serving.RetirePartitions(ctx, domain.TableNotifications, time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC))
+	if err != nil || len(retired) == 0 {
+		t.Errorf("RetirePartitions = %v, %v, want the aged month dropped as the owner", retired, err)
 	}
 }

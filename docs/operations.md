@@ -24,10 +24,12 @@ Broadcast expansion is not a `notify_job_leases` job: its lease is on the broadc
 (`notification_broadcasts.lease_token`, `lease_expires_at`) and covers **one page**, which the page's commit releases
 ([D53](../specs/001-notification-core/design-decisions.md#d53)). A worker that dies mid-page leaves that page waiting for
 its lease, two minutes by default (`WithBroadcastLease`), and the broadcast then resumes at the cursor the last commit left,
-not at the start. A broadcast that makes no progress is one whose `cursor` and `fanned` do not move while it is `pending`:
+not at the start. Pending broadcasts take turns: a lease takes the one that has waited longest
+([D64](../specs/001-notification-core/design-decisions.md#d64)), so a large one does not hold back the rest. A broadcast
+that makes no progress is one whose `cursor` and `fanned` do not move while it is `pending`:
 
 ```sql
-SELECT realm, tenant_id, idem_key, cursor, fanned, lease_expires_at, now() - created_at AS age
+SELECT realm, tenant_id, idem_key, cursor, fanned, lease_expires_at, last_leased_at, now() - created_at AS age
   FROM notification_broadcasts WHERE status = 'pending' ORDER BY created_at;
 ```
 
@@ -66,14 +68,72 @@ If you change a job's interval (`WithJobInterval`, `WithFlushInterval`), scale i
 or the lease's floor of 30 s plus the interval for `digest_flush`. The same threshold serves both alarms. A job
 that has never finished has a null `last_finished_at`, which the failing alarm counts as old.
 
+## The schema
+
+`notifyd migrate` applies what the database does not have, with `NOTIFY_PG_OWNER_DSN` (or `NOTIFY_PG_DSN` when it
+is not set) and nothing else, as the role that owns the schema
+([two roles](security.md#the-database-role)), over a direct connection (not a pooler that works by transaction: the runner holds a session advisory lock).
+It is safe to run again, and from several places at once. Run it before the new binary is rolled out; `notifyd`
+refuses to start against a database that is behind its build or whose applied files are not its build's
+([D61](../specs/001-notification-core/design-decisions.md#d61)). Migrations only go forward, so to roll a binary back
+after one, start the old binary with `NOTIFY_ALLOW_NEWER_SCHEMA=true`; new migrations are written so that the version
+before still works against them.
+
+## Metrics
+
+`notifyd` serves Prometheus series at `/metrics` on `NOTIFY_METRICS_ADDR` (`:9100`, or `off`), a listener of its
+own that needs no credential and belongs on an internal network. A library host passes any
+`ports.Metrics` as `app.Deps.Metrics`; `adapters/driven/metrics/prometheus` is the one the service uses.
+
+| Series | Labels | Set by |
+|---|---|---|
+| `notify_dlq_dead_count_total` | `channel`, `reason` | dispatcher |
+| `notify_lease_lost_total` | `channel` | dispatcher |
+| `notify_deliveries_total` | `channel`, `outcome` (a terminal outcome, or `retry`) | dispatcher |
+| `notify_dispatch_claim_duration_seconds` | | dispatcher |
+| `notify_queue_depth` | `shard` | the replica that holds the `preflight` lease, once a minute |
+| `notify_dependency_up` | `dependency` | each `/readyz` probe: `0` while Redis does not answer |
+| `notify_partition_missing_total` | `table`, `month` | the replica that holds the `partition_provision` lease |
+| `notify_partition_unscoped_total` | `partition` | the same. Alarm on any value above zero |
+| `notify_build_info` | `version`, `goversion` | every process, at start; always `1`. The startup log carries the same two |
+| `notify_idempotency_mismatch_total` | `realm` | whoever takes a call: a replayed key that says something else ([D68](../specs/001-notification-core/design-decisions.md#d68)). Any sustained value is a producer reusing keys |
+| `notify_db_oldest_xmin_age_seconds`, `notify_db_checkpoints_requested` | | the replica that holds the `preflight` lease |
+| `notify_http_requests_total`, `notify_http_request_duration_seconds` | `route`, `method`, `code` | the REST surface |
+| `notify_grpc_requests_total`, `notify_grpc_request_duration_seconds` | `method`, `code` | the gRPC surface |
+
+The gauges a single replica sets are absent from the others: aggregate them with `max` across replicas. The Go runtime's
+and the process's own series are there too.
+
+The alarms below name the engine's metrics by their dotted names, which map to the series above (`notify.dlq.dead.count`
+is `notify_dlq_dead_count_total`; `notify.outbox.depth` is `notify_queue_depth`). The rest, the job alarms,
+`notify.digest.overdue`, `notify.quota.exhausted`, `notify.outbox.oldest_age` and `notify.outbox.dead_tuples`, are
+queries an operator's own exporter runs against PostgreSQL: the engine does not count them.
+
+## Logs
+
+The service logs JSON to standard output. Each REST request is one `http request` line with `request_id`, `method`,
+`route` (the pattern, never the path or query), `status`, `duration_ms` and `realm`; health probes are logged at
+debug. Every answer carries `X-Request-Id`, the caller's own when it sent a usable one, so a support request can be
+found in the log. A handler's panic is logged with its stack and the request id, and answered as a JSON 500.
+
+## gRPC
+
+The listener serves `grpc.health.v1` with no credential: `SERVING`, and `NOT_SERVING` from the start of a shutdown,
+so a load balancer drains the replica before its connections are refused. A health `Watch` a client leaves open holds
+the graceful stop to its fifteen seconds. A connection is bounded to 512 concurrent streams, pinged after a minute of
+quiet, told to reconnect after thirty minutes (so replicas behind one name share long-lived clients), and ended for
+pinging more often than every thirty seconds. A handler's panic is logged with its stack and answered `INTERNAL`.
+Reflection is off.
+
 ## Alarms worth having
 
 | Alarm | Threshold | Why it matters |
 |---|---|---|
 | `notify.outbox.depth` | rising for > 5 min | Deliveries are not draining. A channel is failing or workers are down |
 | `notify.outbox.oldest_age` | > 10 × `BackoffBase` | Something is stuck rather than slow — depth alone can look flat while one tenant or channel starves |
+| `notify.dependency.up` | `0` for > 1 min | Redis is unreachable. The replica stays in service ([D62](../specs/001-notification-core/design-decisions.md#d62)): live streams are refused, quotas fail open and the pre-check misses |
 | `notify.dlq.dead.count` | any increase | A genuine failure: someone was not told something. Labelled `channel` and `reason` (`max_attempts` or `rejected`). Suppressed and no-address outcomes never land here, and a dead letter that a stale worker's write failed to record is not counted |
-| `notify.lease.lost` | sustained non-zero | Workers are losing claims mid-send: `ClaimLease` is shorter than a channel's send time, or workers are stalling. Labelled `channel`. Each loss may mean a duplicate on a `DedupNone` channel |
+| `notify.lease.lost` | sustained non-zero | Workers are losing claims mid-send: a channel ignores its context, or workers are stalling (a send is bounded short of `ClaimLease`, [D59](../specs/001-notification-core/design-decisions.md#d59)). Labelled `channel`. Each loss may mean a duplicate on a `DedupNone` channel |
 | `notify.digest.overdue` | any window past `flush_at` + one interval | The flush job is not running; members are held, not delivered |
 | `notify.quota.exhausted` | per tenant | A tenant hit its ceiling — abuse, a bug in its producer, or a limit that needs raising |
 | `notify.partition.missing` | this month or next absent from `notifications`, `notification_deliveries` or `dead_letters` (`CheckPartitions.Missing`, one per table and month) | Provisioning lapsed; inserts dated in that month fail. Run `EnsurePartitions` |
@@ -225,7 +285,9 @@ average, which understates a burst; give it a few minutes.
 ### An erasure request
 
 `POST /admin/erasure {tenant, recipient}` — or `Catalog.Erase` in service mode — removes the recipient
-from every table in one transaction and returns the rows removed per table. `erasure_requests` records it
+from every table in one transaction and returns the rows removed per table (for `notification_broadcasts`,
+the broadcasts whose inline list was rewritten). Poison the bus recorded under them goes with it; the copy on
+`notify.dlq.<realm>` does not, and expires with its stream (`NOTIFY_DLQ`, seven days). `erasure_requests` records it
 by the hash of the identity. Suppressions are kept by design: they hold address hashes, and removing them
 would resume sending to someone who complained. The pre-check's Redis entries for the recipient's idempotency
 keys are forgotten first, before the rows they mirror are erased, so a producer retrying a key is not told it
@@ -236,6 +298,13 @@ ttl (`PreCheckTTL`, 24 h by default); they are hashes, so nothing in them names 
 
 ## Capacity notes
 
+- **Live streams** share one Redis connection for each server in each replica, whatever their number, and one
+  subscription for each recipient connected to it, so Redis' `maxclients` is not what bounds them. A replica
+  holds at most `NOTIFY_MAX_STREAMS` (10,000) and `NOTIFY_MAX_STREAMS_PER_RECIPIENT` (5); each still costs a
+  client connection, a goroutine and its nudge buffer, so keep the limit below the process's file descriptors and
+  give a proxy in front the same room. A stream whose client reads too slowly loses nudges rather than holding
+  up the others, and is made whole by the count its next connect sends. A lost Redis connection is made again
+  with every subscription (in a cluster the streams end instead, and their clients reconnect).
 - The pre-check in Redis is an optimization. If Redis is empty, every `Notify` takes the durable path and
   **stays correct**. If Redis is down, the live stream falls back to reconnect-time counts and quotas
   fail open. Neither loses a notification. Redis forgetting its quota counters gives every tenant its whole

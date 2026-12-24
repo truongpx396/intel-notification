@@ -29,6 +29,7 @@
 --   TEST 13  no default partition, so a date with no partition is refused  D33 / NR-022
 --   TEST 14  every recipient-scoped table rejects an empty identity component NS-001
 --   TEST 15  at most one pending delivery per address                      NS-002 / D25
+--   TEST 16  a role that serves and owns nothing cannot switch isolation off  NS-001 / D65
 --
 -- The queue's state transitions — the claim, its fence, the terminal move,
 -- fan-out, fairness, digests, cancel, expiry, erasure — are SQL in the Go
@@ -303,6 +304,13 @@ BEGIN
         RAISE EXCEPTION 'FAIL: member_count drifted from member_ids';
     EXCEPTION WHEN check_violation THEN
         RAISE NOTICE 'PASS: member_count always equals the members held';
+    END;
+    BEGIN
+        UPDATE digest_buffer SET member_ids = member_ids || gen_random_uuid(), member_count = member_count + 1
+         WHERE id = open_window;
+        RAISE EXCEPTION 'FAIL: a member was held without its month';
+    EXCEPTION WHEN check_violation THEN
+        RAISE NOTICE 'PASS: every member is held with its created_at';
     END;
     -- A window is flushed once, and only after it stops taking members: flushing an
     -- open one would enqueue a digest that misses the notifications still to arrive.
@@ -713,6 +721,59 @@ BEGIN
     PERFORM pg_temp.accepts(format('SELECT pg_temp.ob(%L, NULL, %L, %L)', gen_random_uuid(), 'email', 'a1'),
         'a notification and a digest to one address do not collide');
     DELETE FROM notification_outbox WHERE topic = 't15';
+END $$;
+
+\echo '=== TEST 16: a role that serves and owns nothing cannot switch isolation off (NS-001, D65) ==='
+RESET ROLE;
+-- What a deployment grants its serving role (deploy/initdb), here over tables that exist already.
+CREATE ROLE notify_app NOLOGIN NOSUPERUSER NOBYPASSRLS;
+GRANT CREATE ON SCHEMA public TO notify_owner;
+GRANT USAGE ON SCHEMA public TO notify_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO notify_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE notify_owner IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO notify_app;
+-- A month made after the grant, as provisioning makes one: by the owner, and scoped.
+SET ROLE notify_owner;
+CREATE TABLE notifications_2031m03 PARTITION OF notifications
+    FOR VALUES FROM ('2031-03-01 00:00:00+00') TO ('2031-04-01 00:00:00+00');
+DO $$ BEGIN PERFORM notify_apply_recipient_scope('notifications_2031m03'); END $$;
+SET ROLE notify_app;
+
+DO $$
+DECLARE stmt text;
+BEGIN
+    FOREACH stmt IN ARRAY ARRAY[
+        'ALTER TABLE notifications NO FORCE ROW LEVEL SECURITY',
+        'ALTER TABLE notifications DISABLE ROW LEVEL SECURITY',
+        'ALTER TABLE notifications_2031m03 DISABLE ROW LEVEL SECURITY',
+        'DROP POLICY recipient_scope ON notifications',
+        'DROP TABLE notifications_2026m09',
+        'TRUNCATE notifications',
+        'CREATE TABLE public.notify_app_made (n int)'
+    ] LOOP
+        BEGIN
+            EXECUTE stmt;
+            RAISE EXCEPTION 'FAIL: the serving role ran: %', stmt;
+        EXCEPTION WHEN insufficient_privilege THEN
+            RAISE NOTICE 'PASS: the serving role is refused: %', stmt;
+        END;
+    END LOOP;
+END $$;
+
+DO $$
+DECLARE n int;
+BEGIN
+    SELECT count(*) INTO n FROM notifications;
+    PERFORM pg_temp.expect(n = 0, 'the serving role, unscoped, sees nothing');
+    PERFORM pg_temp.scope('aisat', 'workspace', 'w1', 'user', 'u16');
+    INSERT INTO notifications (id, realm, tenant_kind, tenant_id, recipient_kind, recipient_id,
+                               topic, title, idem_key, created_at)
+    VALUES (gen_random_uuid(), 'aisat', 'workspace', 'w1', 'user', 'u16', 'ingestion_complete', 'app',
+            'k16', '2031-03-15 00:00:00+00');
+    SELECT count(*) INTO n FROM notifications;
+    PERFORM pg_temp.expect(n = 1, 'the serving role reads and writes its scope, in a month made after its grant');
+    PERFORM pg_temp.scope('aisat', 'workspace', 'w1', 'user', 'u1');
+    SELECT count(*) INTO n FROM notifications_2031m03;
+    PERFORM pg_temp.expect(n = 0, 'a partition read by name is scoped for the serving role too');
 END $$;
 
 RESET ROLE;

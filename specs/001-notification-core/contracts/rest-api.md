@@ -30,7 +30,7 @@ token.
 | POST | `/notifications/{id}/read` | Mark one read | Idempotent. **404**, not 403, for a notification the caller does not own — a 403 confirms the id exists |
 | POST | `/notifications/read-all` | Mark all read | Idempotent |
 | POST | `/notifications/{id}/archive` | Archive one | Body `{archived: bool}`; idempotent; archived items leave the default list and the badge |
-| GET | `/notifications/stream` | Live push | Server-sent events. On every (re)connect the server sends the authoritative bounded count **first**, as `event: count` with `{count, capped}`. Then, per nudge, it loads the item **under the caller's scope** and sends `event: notification` with `{item, unread}`; a nudge that loads nothing sends nothing, and one notification is sent once per connection however often it is nudged ([D16](../design-decisions.md#d16)). `EventSource` cannot set a header, so on this route **only** the token may travel as `?token=`; a header, when there is one, wins. An idle stream sends a comment every 25 seconds |
+| GET | `/notifications/stream` | Live push | Server-sent events. On every (re)connect the server sends the authoritative bounded count **first**, as `event: count` with `{count, capped}`. Then, per nudge, it loads the item **under the caller's scope** and sends `event: notification` with `{item, unread}`; a nudge that loads nothing sends nothing, and one notification is sent once per connection however often it is nudged ([D16](../design-decisions.md#d16)). `EventSource` cannot set a header, so on this route **only** the token may travel as `?token=`; a header, when there is one, wins. An idle stream sends a comment every 25 seconds. A replica holds a bounded number of streams, and of one recipient's (10,000 and 5 by default), so one session cannot take every connection: past those the answer is `429` or `503` with `Retry-After`. A browser's `EventSource` does not retry after a status that is not `200`, so a client that opens one stream for each tab handles it |
 
 ## Preferences and schedule
 
@@ -56,13 +56,13 @@ leaked link disables one preference, not everything), and valid for at least 60 
 | Method | Path | Purpose | Notes |
 |---|---|---|---|
 | GET | `/admin/tenants/{tenant_kind}/{tenant_id}/preferences` | A tenant's defaults and locks | Operator, or a host-authorized tenant administrator |
-| PUT | `/admin/tenants/{tenant_kind}/{tenant_id}/preferences` | Set them | Body `[{topic, channel, enabled, locked}]`. Essential topics cannot be disabled. Rows are applied in order and a refusal (`422`, with its `row`) stops there; each is an upsert, so the request is safe to retry once fixed |
+| PUT | `/admin/tenants/{tenant_kind}/{tenant_id}/preferences` | Set them | Body `[{topic, channel, enabled, locked}]`. Essential topics cannot be disabled. The rows are stored together or not at all: a refusal (`422`, with the first refused `row`) stores none of them, so a tenant is never left with half a policy. A later row for the same topic and channel replaces an earlier one |
 
 ## Operator
 
 | Method | Path | Purpose | Notes |
 |---|---|---|---|
-| POST | `/admin/notifications/broadcast` | Announce to an audience | Body `{tenant, audience \| recipients, topic, data, title?, body?, priority?, idem_key}`. Records a durable broadcast and returns `202` with its id; audited (NR-020) |
+| POST | `/admin/notifications/broadcast` | Announce to an audience | Body `{tenant, audience \| recipients, topic, data, title?, body?, priority?, idem_key}`. Records a durable broadcast and returns `202` with `{broadcast_id, applied, content_mismatch}`; a reused `idem_key` with another audience or message is `applied: false, content_mismatch: true`, and nothing is sent (D68); audited (NR-020) |
 | GET | `/admin/notifications/dead-letters` | Inspect dead letters | Filter by tenant, channel, `reason` (`max_attempts \| rejected \| poison`). Correct outcomes (suppressed, no address) are not here — see `/admin/notifications/deliveries` |
 | POST | `/admin/notifications/dead-letters/{id}/replay` | Re-drive one | Enqueues a fresh delivery and records `replayed_at`, once per dead letter |
 | GET | `/admin/notifications/deliveries` | Delivery history | Filter by tenant, channel, outcome, time |
@@ -80,7 +80,7 @@ token's, and a body that names one is refused.
 | Method | Path | Purpose | Notes |
 |---|---|---|---|
 | GET | `/healthz` | Liveness | `200` while the process serves requests. No dependencies checked, so an orchestrator never restarts a healthy process because the database blinked |
-| GET | `/readyz` | Readiness | `200` when PostgreSQL answers and the current month's partitions exist; `503` otherwise, with the failing check named. The e2e suite and deploy tooling wait on this |
+| GET | `/readyz` | Readiness | `200` when PostgreSQL answers and the current month's partitions exist; `503` otherwise, with the failing check named. Redis down does not fail it: the answer is `200` with `"degraded":["redis"]`, because nothing is lost or sent twice without it and leaving the load balancer would lose everything ([D62](../design-decisions.md#d62)). The e2e suite and deploy tooling wait on this |
 
 ## Provider callbacks
 
@@ -101,6 +101,13 @@ token's, and a body that names one is refused.
 | Invalid or expired unsubscribe token | `410` | A page explaining the link expired, with a route to preferences |
 | A query parameter or body that is not what the route takes: a `limit` that is not a number, an unknown `state`, a locale that is not a language tag, a malformed cursor, an unknown body field such as a `recipient`, a missing `enabled` | `400` | Says what is wrong. A body that names a recipient, a tenant or a realm is refused, never read as the session's |
 | Unverified webhook signature | `401` | Empty body; the payload is not parsed |
+| A live stream past the recipient's limit, or past the replica's | `429`, `503` | With `Retry-After`. Nothing is subscribed |
+| A fault of the engine's, or a panic in a handler | `500` | `{"error":"internal error"}`: never what failed |
+| The request's deadline passed, or its caller left | `503` | Empty. Not reported as a fault |
+
+Every response carries `X-Request-Id`: the caller's, when it is 1 to 128 of `A-Z a-z 0-9 . _ : -`, otherwise a new
+one. The access log names each request by that id, its method, route pattern, status, duration and realm, and never
+by its path or query: a path holds ids and the stream's query holds a token.
 
 ## Observable assertions
 

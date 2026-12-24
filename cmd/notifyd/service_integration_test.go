@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -18,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,12 +32,14 @@ import (
 	natscontainer "github.com/testcontainers/testcontainers-go/modules/nats"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
 	"github.com/truongpx396/intel-notification/adapters/driving/grpcclient"
 	"github.com/truongpx396/intel-notification/domain"
 	"github.com/truongpx396/intel-notification/internal/notifytest"
 	"github.com/truongpx396/intel-notification/internal/pgtest"
 	"github.com/truongpx396/intel-notification/internal/redistest"
+	"github.com/truongpx396/intel-notification/migrations"
 )
 
 // T049a, T051, NS-011. The service as a process: Build against a real PostgreSQL as its table owner and a
@@ -132,6 +136,16 @@ type serviceOpts struct {
 	webhookSecret, otherWebhookSecret string
 	// previousWebhookSecret is the secret realm "local" is rotating away from: still accepted, beside the new one.
 	previousWebhookSecret string
+	// logTo takes the service's log; nil: it is discarded.
+	logTo io.Writer
+	// redisVia turns Redis' address into the one the service is given, to stand something in between.
+	redisVia func(addr string) string
+	// twoRoles serves as the application role and gives the owner's address for what needs an owner (D65).
+	twoRoles bool
+	// before changes the test's database before the service is built on it.
+	before func(*pgtest.DB)
+	// unstarted builds the service and leaves Run to the test.
+	unstarted bool
 }
 
 func startServiceWith(t *testing.T, o serviceOpts) *world {
@@ -160,6 +174,10 @@ VALUES ('local', 'email', 'resend', 0, $1::jsonb, $2)`,
 		}
 	}
 	redisOpt := redistest.New(t).Client.Options()
+	redisAddr := redisOpt.Addr
+	if o.redisVia != nil {
+		redisAddr = o.redisVia(redisAddr)
+	}
 	bindings, jwksSetting, operatorTokens := "local-producer=local", "local="+jwks.URL, write("operator", "operator-secret")
 	if secondRealm {
 		bindings, jwksSetting = "local-producer=local,other-producer=other", "local="+jwks.URL+",other="+jwks.URL
@@ -175,16 +193,25 @@ VALUES ('local', 'email', 'resend', 0, $1::jsonb, $2)`,
 	if o.otherWebhookSecret != "" {
 		webhookSecrets = append(webhookSecrets, "other="+write("resend-webhook-secret-other", o.otherWebhookSecret))
 	}
+	if o.before != nil {
+		o.before(w.db)
+	}
+	serving, owning := dsnOf(w.db.Owner), ""
+	if o.twoRoles {
+		serving, owning = dsnOf(w.db.App), dsnOf(w.db.Owner)
+	}
 	cfg, err := LoadConfig(func(k string) string {
 		return map[string]string{
 			"NOTIFY_RESEND_WEBHOOK_SECRETS": strings.Join(webhookSecrets, ","),
-			"NOTIFY_PG_DSN":                 dsnOf(w.db.Owner),
-			"NOTIFY_REDIS_URL":              fmt.Sprintf("redis://%s/%d", redisOpt.Addr, redisOpt.DB),
+			"NOTIFY_PG_DSN":                 serving,
+			"NOTIFY_PG_OWNER_DSN":           owning,
+			"NOTIFY_REDIS_URL":              fmt.Sprintf("redis://%s/%d", redisAddr, redisOpt.DB),
 			"NOTIFY_REALM_BINDINGS":         bindings,
 			"NOTIFY_RECIPIENT_JWKS":         jwksSetting,
 			"NOTIFY_ALLOW_INSECURE_HTTP":    "true",
 			"NOTIFY_HTTP_ADDR":              "127.0.0.1:0",
 			"NOTIFY_GRPC_ADDR":              "127.0.0.1:0",
+			"NOTIFY_METRICS_ADDR":           "127.0.0.1:0",
 			"NOTIFY_PUBLIC_URL":             "http://notify.example.test",
 			"NOTIFY_UNSUBSCRIBE_KEYS":       "k1=" + write("unsub-key", strings.Repeat("u", 40)),
 			"NOTIFY_OPERATOR_TOKENS":        operatorTokens,
@@ -196,10 +223,18 @@ VALUES ('local', 'email', 'resend', 0, $1::jsonb, $2)`,
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	logTo := o.logTo
+	if logTo == nil {
+		logTo = io.Discard
+	}
+	log := slog.New(slog.NewJSONHandler(logTo, nil))
 	w.svc, err = Build(t.Context(), cfg, log)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
+	}
+	if o.unstarted {
+		t.Cleanup(w.svc.Close)
+		return w
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	w.stop, w.done = stop, make(chan error, 1)
@@ -448,7 +483,7 @@ func TestTheServiceRefusesADatabaseRoleThatBypassesRowLevelSecurity(t *testing.T
 			return map[string]string{
 				"NOTIFY_PG_DSN": dsn, "NOTIFY_REDIS_URL": fmt.Sprintf("redis://%s/%d", redisOpt.Addr, redisOpt.DB),
 				"NOTIFY_REALM_BINDINGS": "p=local", "NOTIFY_RECIPIENT_JWKS": "local=https://host.example.test/jwks.json",
-				"NOTIFY_HTTP_ADDR": "127.0.0.1:0", "NOTIFY_GRPC_ADDR": "127.0.0.1:0", "NOTIFY_ALLOW_PRIVILEGED_DB_ROLE": allow,
+				"NOTIFY_HTTP_ADDR": "127.0.0.1:0", "NOTIFY_GRPC_ADDR": "127.0.0.1:0", "NOTIFY_METRICS_ADDR": "off", "NOTIFY_ALLOW_PRIVILEGED_DB_ROLE": allow,
 			}[k]
 		}
 	}
@@ -619,6 +654,26 @@ func TestTheServiceIngestsFromJetStreamInTheRealmOfTheSubject(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	// The dead-letter copy is in a stream of its own, and the ingest stream holds only what was published.
+	for name, want := range map[string]uint64{"NOTIFY_INGEST": 3, "NOTIFY_DLQ": 1} {
+		err = eventually(10*time.Second, func() error {
+			s, err := js.Stream(ctx, name)
+			if err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+			info, err := s.Info(ctx)
+			if err != nil {
+				return err
+			}
+			if info.State.Msgs != want {
+				return fmt.Errorf("%s holds %d messages, want %d", name, info.State.Msgs, want)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Error(err)
+		}
 	}
 }
 
@@ -843,5 +898,557 @@ func TestAResendWebhookSecretIsRotatedByOverlap(t *testing.T) {
 	unknown := "whsec_" + base64.StdEncoding.EncodeToString([]byte("a secret nobody configured"))
 	if code := w.callback(body, svixHeaders(unknown, "msg_2", now, body)); code != http.StatusUnauthorized {
 		t.Errorf("signed with a secret nobody configured: status %d, want 401", code)
+	}
+}
+
+// httpGet is one GET without credentials.
+func httpGet(t *testing.T, url string) (int, string) {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, string(body)
+}
+
+// R-02. What the engine alarms on reaches a scraper: a delivery parked as a dead letter, and the calls that
+// brought it, are in /metrics, on a listener of its own and not on the recipient-facing one.
+func TestADeadLetteredDeliveryIsScrapedFromMetrics(t *testing.T) {
+	t.Parallel()
+	w := startService(t, true)
+	// With no templates the email has no copy to send, so it is rejected and parked.
+	if failedAt, err := w.scenario(true); err == nil {
+		t.Fatalf("the scenario passed (%q), want the email rejected for want of copy", failedAt)
+	}
+	addr := w.svc.MetricsAddr()
+	if addr == "" {
+		t.Fatal("no metrics listener")
+	}
+	var body string
+	if err := eventually(20*time.Second, func() error {
+		var code int
+		code, body = httpGet(t, "http://"+addr+"/metrics")
+		if code != http.StatusOK || !strings.Contains(body, `notify_dlq_dead_count_total{channel="email",reason="rejected"} 1`) {
+			return fmt.Errorf("/metrics = %d, with no dead letter counted", code)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("%v", err)
+	}
+	for _, want := range []string{`notify_grpc_requests_total{code="OK",method="/notify.v1.Notifier/Notify"} 1`, `notify_deliveries_total{channel="email",outcome="rejected"} 1`, "notify_dispatch_claim_duration_seconds_count "} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/metrics has no %q", want)
+		}
+	}
+	if code, _ := httpGet(t, "http://"+w.svc.HTTPAddr()+"/metrics"); code != http.StatusNotFound {
+		t.Errorf("GET /metrics on the recipient-facing listener = %d, want 404", code)
+	}
+}
+
+// R-03. A stop with a live stream open ends the stream at once, lets the call in flight finish, and returns
+// well inside the grace; before, the stream held the HTTP shutdown until it gave up and the call was cut.
+func TestShutdownEndsStreamsAndLetsACallInFlightFinish(t *testing.T) {
+	t.Parallel()
+	w := startService(t, false)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	if _, err := w.catalog.UpsertTopic(ctx, "t", domain.TopicDef{DefaultChannels: []domain.ChannelKind{"in_app"}, DefaultPriority: domain.PriorityInfo}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A live stream, open.
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+w.svc.HTTPAddr()+"/notifications/stream", nil)
+	req.Header.Set("Authorization", "Bearer "+w.signer.Recipient("local", wsTenant, ada, time.Now(), 10*time.Minute))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	stream := bufio.NewReader(resp.Body)
+	if line, err := stream.ReadString('\n'); err != nil || !strings.HasPrefix(line, "event: count") {
+		t.Fatalf("the stream began %q, %v", line, err)
+	}
+
+	// A producer's call, held in flight by a lock on the table it writes.
+	lock, err := w.db.Admin.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Rollback(context.WithoutCancel(ctx)) }()
+	if _, err := lock.Exec(ctx, `LOCK TABLE notify_idem IN EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	sent := make(chan error, 1)
+	go func() {
+		_, err := w.sender.Notify(ctx, domain.Notification{Tenant: wsTenant, Recipient: ada, Topic: "t", IdemKey: "k1", Title: "Hello"})
+		sent <- err
+	}()
+	if err := eventually(10*time.Second, func() error {
+		var waiting int
+		if err := w.db.Admin.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&waiting); err != nil {
+			return final{err}
+		}
+		if waiting == 0 {
+			return errors.New("the call is not waiting on the lock yet")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	w.stop()
+	unlocked := make(chan error, 1)
+	time.AfterFunc(time.Second, func() { unlocked <- lock.Commit(ctx) })
+	if err := <-sent; err != nil {
+		t.Errorf("the call in flight at the stop failed: %v", err)
+	}
+	if err := <-unlocked; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-w.done:
+		w.done <- err // the cleanup reads it too
+	case <-time.After(30 * time.Second):
+		t.Fatal("the service did not stop")
+	}
+	if took := time.Since(start); took > 8*time.Second {
+		t.Errorf("the service took %v to stop with a stream open, want it to end the stream and stop", took)
+	}
+}
+
+// R-07. A load balancer asks grpc.health.v1, with no credentials of a producer, and is told when the
+// service is on its way out.
+func TestGRPCHealthNeedsNoCredentialsAndTurnsNotServingAtShutdown(t *testing.T) {
+	t.Parallel()
+	w := startService(t, false)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	conn, err := grpc.NewClient(w.svc.GRPCAddr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	health := healthpb.NewHealthClient(conn)
+
+	got, err := health.Check(ctx, &healthpb.HealthCheckRequest{})
+	if err != nil || got.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+		t.Fatalf("Check = %v, %v, want SERVING", got, err)
+	}
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	defer stopWatch()
+	watch, err := health.Watch(watchCtx, &healthpb.HealthCheckRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first, err := watch.Recv(); err != nil || first.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+		t.Fatalf("the watch began %v, %v, want SERVING", first, err)
+	}
+	w.stop()
+	if next, err := watch.Recv(); err != nil || next.GetStatus() != healthpb.HealthCheckResponse_NOT_SERVING {
+		t.Fatalf("after the stop the watch said %v, %v, want NOT_SERVING", next, err)
+	}
+	stopWatch() // a watcher that stays would hold the graceful stop to its grace
+	select {
+	case err := <-w.done:
+		w.done <- err // the cleanup reads it too
+	case <-time.After(30 * time.Second):
+		t.Fatal("the service did not stop")
+	}
+}
+
+// R-17. A binary and a database that do not agree about the schema do not run together: missing tables and
+// policies are not found when a request is, and one that was changed under a recorded version is another
+// schema. A database ahead of the binary is refused too, unless the operator says to start anyway, which is
+// how a binary is rolled back after a migration.
+func TestTheServiceRefusesASchemaThatIsNotItsOwn(t *testing.T) {
+	t.Parallel()
+	redisOpt := redistest.New(t).Client.Options()
+	cases := []struct {
+		name, tamper string
+		allowNewer   bool
+		want         error
+	}{
+		{"its own", `SELECT 1`, false, nil},
+		{"behind", `DELETE FROM notify_schema_migrations WHERE version = 3`, false, migrations.ErrBehind},
+		{"behind, newer allowed", `DELETE FROM notify_schema_migrations WHERE version = 3`, true, migrations.ErrBehind},
+		{"changed, newer allowed", `UPDATE notify_schema_migrations SET checksum = 'x' WHERE version = 1`, true, migrations.ErrChanged},
+		{"ahead", `INSERT INTO notify_schema_migrations (version, name, checksum) VALUES (999, '0999_x.sql', 'x')`, false, migrations.ErrAhead},
+		{"ahead, newer allowed", `INSERT INTO notify_schema_migrations (version, name, checksum) VALUES (999, '0999_x.sql', 'x')`, true, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			db := pgtest.New(t)
+			if _, err := db.Admin.Exec(t.Context(), tc.tamper); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(func(k string) string {
+				return map[string]string{
+					"NOTIFY_PG_DSN": dsnOf(db.Owner), "NOTIFY_REDIS_URL": fmt.Sprintf("redis://%s/%d", redisOpt.Addr, redisOpt.DB),
+					"NOTIFY_REALM_BINDINGS": "p=local", "NOTIFY_RECIPIENT_JWKS": "local=https://host.example.test/jwks.json",
+					"NOTIFY_HTTP_ADDR": "127.0.0.1:0", "NOTIFY_GRPC_ADDR": "127.0.0.1:0", "NOTIFY_METRICS_ADDR": "off",
+					"NOTIFY_ALLOW_NEWER_SCHEMA": strconv.FormatBool(tc.allowNewer),
+				}[k]
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc, err := Build(t.Context(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			if svc != nil {
+				svc.Close()
+			}
+			if !errors.Is(err, tc.want) {
+				t.Errorf("Build = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+// `notifyd migrate` brings an empty database to the schema, with the database's address and nothing else
+// configured; anything else on the command line is refused before anything is touched.
+func TestTheMigrateCommandBuildsTheSchema(t *testing.T) {
+	t.Parallel()
+	db := pgtest.NewBare(t)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	env := func(dsn string) func(string) string {
+		return func(k string) string { return map[string]string{"NOTIFY_PG_DSN": dsn}[k] }
+	}
+	if code := run(t.Context(), []string{"nonsense"}, env(dsnOf(db.Owner)), log); code != 2 {
+		t.Errorf("an unknown command exits %d, want 2", code)
+	}
+	if code := run(t.Context(), []string{"migrate"}, env(""), log); code != 2 {
+		t.Errorf("migrate with no database exits %d, want 2", code)
+	}
+	if err := migrations.Check(t.Context(), db.Owner); !errors.Is(err, migrations.ErrBehind) {
+		t.Fatalf("Check before = %v, want nothing applied by the refusals", err)
+	}
+	for range 2 {
+		if code := run(t.Context(), []string{"migrate"}, env(dsnOf(db.Owner)), log); code != 0 {
+			t.Fatalf("migrate exits %d, want 0", code)
+		}
+	}
+	if err := migrations.Check(t.Context(), db.Owner); err != nil {
+		t.Errorf("Check after = %v, want the schema", err)
+	}
+}
+
+// R-08. The service writes the access log of its REST surface to the log everything else goes to.
+func TestTheServiceLogsItsRequests(t *testing.T) {
+	t.Parallel()
+	var out syncLog
+	w := startServiceWith(t, serviceOpts{logTo: &out})
+	if status, _ := httpGet(t, "http://"+w.svc.HTTPAddr()+"/notifications/unread-count?token=hunter2"); status != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", status)
+	}
+	if err := eventually(5*time.Second, func() error {
+		if !strings.Contains(out.String(), `"route":"/notifications/unread-count"`) {
+			return errors.New("no access line yet")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("%v: %s", err, out.String())
+	}
+	if strings.Contains(out.String(), "hunter2") {
+		t.Errorf("the log holds the query: %s", out.String())
+	}
+}
+
+type syncLog struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncLog) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncLog) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// cutter is a TCP forwarder that can be cut, standing for a dependency that stops answering.
+type cutter struct {
+	ln    net.Listener
+	mu    sync.Mutex
+	conns []net.Conn
+	cut   bool
+}
+
+func newCutter(t *testing.T) (via func(string) string, cut func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &cutter{ln: ln}
+	t.Cleanup(c.cutAll)
+	return func(target string) string {
+		go func() {
+			for {
+				in, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				out, err := net.Dial("tcp", target)
+				if err != nil || !c.hold(in, out) {
+					_ = in.Close()
+					continue
+				}
+				go func() { _, _ = io.Copy(out, in); _ = out.Close() }()
+				go func() { _, _ = io.Copy(in, out); _ = in.Close() }()
+			}
+		}()
+		return ln.Addr().String()
+	}, c.cutAll
+}
+
+func (c *cutter) hold(conns ...net.Conn) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.conns = append(c.conns, conns...)
+	return !c.cut
+}
+
+func (c *cutter) cutAll() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cut = true
+	_ = c.ln.Close()
+	for _, conn := range c.conns {
+		_ = conn.Close()
+	}
+}
+
+// R-10. Losing Redis costs speed and not correctness, so it does not take the replica out of service:
+// /readyz stays 200 and says Redis is degraded, and the inbox still answers.
+func TestTheServiceStaysReadyWithoutRedis(t *testing.T) {
+	t.Parallel()
+	via, cut := newCutter(t)
+	w := startServiceWith(t, serviceOpts{redisVia: via})
+	ready := func() (int, string) {
+		r, err := http.Get("http://" + w.svc.HTTPAddr() + "/readyz")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Body.Close()
+		b, _ := io.ReadAll(r.Body)
+		return r.StatusCode, string(b)
+	}
+	if code, body := ready(); code != 200 || strings.Contains(body, "degraded") {
+		t.Fatalf("readyz = %d %s, want 200 with nothing degraded", code, body)
+	}
+	cut()
+	if code, body := ready(); code != 200 || !strings.Contains(body, `"degraded":["redis"]`) {
+		t.Fatalf("readyz with Redis gone = %d %s, want 200 naming redis as degraded", code, body)
+	}
+}
+
+// R-18, D65. A service that owns nothing does everything a service does: the scenario and an erasure, which
+// between them write and delete every table a recipient is in, and provisioning, which the owner's address is for.
+// The role it serves as cannot switch isolation off.
+func TestTheServiceServesAsARoleThatDoesNotOwnTheSchema(t *testing.T) {
+	t.Parallel()
+	var out syncLog
+	// The months ahead are made by the maintenance, as the owner: the next one is dropped first, so that there
+	// is one to make.
+	next := time.Date(time.Now().UTC().Year(), time.Now().UTC().Month()+1, 1, 0, 0, 0, 0, time.UTC)
+	partition := fmt.Sprintf("notifications_%04dm%02d", next.Year(), int(next.Month()))
+	w := startServiceWith(t, serviceOpts{email: true, twoRoles: true, logTo: &out, before: func(db *pgtest.DB) {
+		if _, err := db.Owner.Exec(t.Context(), "DROP TABLE "+partition); err != nil {
+			t.Fatalf("drop %s: %v", partition, err)
+		}
+	}})
+	if failedAt, err := w.scenario(false); err != nil {
+		t.Fatalf("the scenario failed at %q: %v", failedAt, err)
+	}
+	if err := eventually(10*time.Second, func() error {
+		var exists bool
+		if err := w.db.Admin.QueryRow(t.Context(), `SELECT to_regclass($1) IS NOT NULL`, partition).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return fmt.Errorf("%s is not there", partition)
+		}
+		return nil
+	}); err != nil {
+		t.Errorf("provisioning as the owner: %v", err)
+	}
+	req, _ := http.NewRequest(http.MethodPost, "http://"+w.svc.HTTPAddr()+"/admin/erasure",
+		strings.NewReader(`{"tenant":{"kind":"workspace","id":"w1"},"recipient":{"kind":"user","id":"ada"}}`))
+	req.Header.Set("Authorization", "Bearer operator-secret")
+	r, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(r.Body)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		t.Errorf("erasure = %d %s, want 200", r.StatusCode, body)
+	}
+	if _, err := w.db.App.Exec(t.Context(), `ALTER TABLE notifications NO FORCE ROW LEVEL SECURITY`); err == nil {
+		t.Error("the serving role switched FORCE off: it owns the table")
+	}
+	if log := out.String(); strings.Contains(log, "permission denied") || strings.Contains(log, "42501") {
+		t.Errorf("the service was refused something it needs:\n%s", log)
+	}
+	if log := out.String(); strings.Contains(log, "owns the schema") {
+		t.Errorf("warned that the serving role owns the schema, and it does not:\n%s", log)
+	}
+}
+
+// R-18. A serving role that owns the schema is told: it can switch off what isolates its recipients.
+func TestTheServiceWarnsWhenTheServingRoleOwnsTheSchema(t *testing.T) {
+	t.Parallel()
+	var out syncLog
+	startServiceWith(t, serviceOpts{logTo: &out})
+	if !strings.Contains(out.String(), "owns the schema") {
+		t.Errorf("no warning that the role can disable row-level security:\n%s", out.String())
+	}
+}
+
+// R-18. The owner's address must be an owner's: a role that cannot make a partition, or one that bypasses
+// row-level security, is refused at startup and not at the first month that is missing. A process that runs no
+// maintenance does not use it.
+func TestTheServiceChecksTheOwnersRole(t *testing.T) {
+	t.Parallel()
+	db := pgtest.New(t)
+	redisOpt := redistest.New(t).Client.Options()
+	for name, tc := range map[string]struct {
+		role, owner string
+		want        string // empty: it starts
+	}{
+		"a role that owns nothing": {"all", dsnOf(db.App), "does not own"},
+		"a superuser":              {"all", dsnOf(db.Admin), "row-level security"},
+		"an api process":           {"api", dsnOf(db.App), ""},
+		"the owner":                {"worker", dsnOf(db.Owner), ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := LoadConfig(func(k string) string {
+				return map[string]string{
+					"NOTIFY_PG_DSN": dsnOf(db.App), "NOTIFY_PG_OWNER_DSN": tc.owner, "NOTIFY_ROLE": tc.role,
+					"NOTIFY_REDIS_URL":      fmt.Sprintf("redis://%s/%d", redisOpt.Addr, redisOpt.DB),
+					"NOTIFY_REALM_BINDINGS": "p=local", "NOTIFY_RECIPIENT_JWKS": "local=https://host.example.test/jwks.json",
+					"NOTIFY_HTTP_ADDR": "127.0.0.1:0", "NOTIFY_GRPC_ADDR": "127.0.0.1:0", "NOTIFY_METRICS_ADDR": "off",
+				}[k]
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc, err := Build(t.Context(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			if svc != nil {
+				svc.Close()
+			}
+			switch {
+			case tc.want == "" && err != nil:
+				t.Errorf("Build = %v, want it to start", err)
+			case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+				t.Errorf("Build = %v, want a refusal saying %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// R-18. `notifyd migrate` applies the schema as the owner when the owner's address is given, and it is the
+// owner's tables that the application role is then granted.
+func TestTheMigrateCommandPrefersTheOwnersAddress(t *testing.T) {
+	t.Parallel()
+	db := pgtest.NewBare(t)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if code := run(t.Context(), []string{"migrate"}, env(map[string]string{"NOTIFY_PG_DSN": dsnOf(db.App)}), log); code != 1 {
+		t.Errorf("migrate as a role that may create nothing exits %d, want 1", code)
+	}
+	both := map[string]string{"NOTIFY_PG_DSN": dsnOf(db.App), "NOTIFY_PG_OWNER_DSN": dsnOf(db.Owner)}
+	if code := run(t.Context(), []string{"migrate"}, env(both), log); code != 0 {
+		t.Fatalf("migrate exits %d, want 0: the owner's address is the one that migrates", code)
+	}
+	if err := migrations.Check(t.Context(), db.App); err != nil {
+		t.Errorf("Check as the application role = %v, want the schema, readable by it", err)
+	}
+	if code := run(t.Context(), []string{"migrate"}, env(map[string]string{"NOTIFY_PG_OWNER_DSN": dsnOf(db.Owner)}), log); code != 0 {
+		t.Errorf("migrate with the owner's address alone exits %d, want 0", code)
+	}
+}
+
+// R-19, D66. The service keeps topics for a while, and a registration through it is seen by its very next call:
+// the catalog writes through the cache the surfaces read.
+func TestATopicChangedThroughTheServiceIsSeenAtOnce(t *testing.T) {
+	t.Parallel()
+	w := startService(t, false)
+	def := domain.TopicDef{DefaultChannels: []domain.ChannelKind{"in_app"}, DefaultPriority: domain.PriorityInfo}
+	send := func(key string, priority domain.Priority) {
+		t.Helper()
+		def.DefaultPriority = priority
+		if _, err := w.catalog.UpsertTopic(t.Context(), "changing", def); err != nil {
+			t.Fatalf("register: %v", err)
+		}
+		if _, err := w.sender.Notify(t.Context(), domain.Notification{Tenant: wsTenant, Recipient: ada, Topic: "changing", IdemKey: key, Title: "Hi"}); err != nil {
+			t.Fatalf("Notify: %v", err)
+		}
+		var got string
+		if err := w.db.Admin.QueryRow(t.Context(), `SELECT priority FROM notifications WHERE idem_key = $1`, key).Scan(&got); err != nil || got != string(priority) {
+			t.Fatalf("%s was stored with priority %q, %v, want %q", key, got, err, priority)
+		}
+	}
+	send("k1", domain.PriorityInfo)
+	send("k2", domain.PriorityCritical)
+}
+
+// D68. A producer that reuses a key is told, over gRPC, and an operator can alarm on it.
+func TestAReusedKeyIsSaidToTheProducerAndScrapedFromMetrics(t *testing.T) {
+	t.Parallel()
+	w := startService(t, false)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	def := domain.TopicDef{DefaultChannels: []domain.ChannelKind{"in_app"}, DefaultPriority: domain.PriorityInfo}
+	if _, err := w.catalog.UpsertTopic(ctx, "build_done", def); err != nil {
+		t.Fatal(err)
+	}
+	note := domain.Notification{Tenant: wsTenant, Recipient: ada, Topic: "build_done", IdemKey: "build", Title: "Build 1 is done"}
+	if r, err := w.sender.Notify(ctx, note); err != nil || !r.Applied {
+		t.Fatalf("Notify = %+v, %v, want applied", r, err)
+	}
+	note.Title = "Build 2 is done"
+	if r, err := w.sender.Notify(ctx, note); err != nil || r.Applied || !r.ContentMismatch {
+		t.Fatalf("Notify under a spent key = %+v, %v, want a replay that reports the mismatch", r, err)
+	}
+	code, body := httpGet(t, "http://"+w.svc.MetricsAddr()+"/metrics")
+	if want := `notify_idempotency_mismatch_total{realm="local"} 1`; code != http.StatusOK || !strings.Contains(body, want) {
+		t.Errorf("/metrics = %d with no %q", code, want)
+	}
+}
+
+// R-32. A scraper can tell which build answers it.
+func TestTheServiceSaysWhichBuildItIsInMetrics(t *testing.T) {
+	t.Parallel()
+	w := startService(t, false)
+	code, body := httpGet(t, "http://"+w.svc.MetricsAddr()+"/metrics")
+	want := `notify_build_info{goversion="` + runtime.Version() + `",version="` + version() + `"} 1`
+	if code != http.StatusOK || !strings.Contains(body, want) {
+		t.Errorf("/metrics = %d with no %q", code, want)
+	}
+}
+
+// R-03. A stop can reach a server before the goroutine that serves it has run, so a SIGTERM during a start is
+// still a clean stop. The servers are stopped here first, which is what that order leaves behind.
+func TestAStopThatArrivesBeforeTheListenersServeIsClean(t *testing.T) {
+	t.Parallel()
+	w := startServiceWith(t, serviceOpts{unstarted: true})
+	_ = w.svc.httpSrv.Close()
+	w.svc.grpcSrv.Stop()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := w.svc.Run(ctx); err != nil {
+		t.Errorf("Run = %v, want a clean stop", err)
 	}
 }

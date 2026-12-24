@@ -104,6 +104,24 @@ lint: ## golangci-lint: depguard boundaries, parallel-test rules, formatting
 	@command -v golangci-lint >/dev/null || { echo "golangci-lint not installed: https://golangci-lint.run/docs/welcome/install/"; exit 1; }
 	golangci-lint run ./...
 
+# Go fuzzes one target at a time, so each package with one is walked. A failing input is written under that
+# package's testdata/fuzz: commit it with the fix.
+FUZZTIME ?= 30s
+.PHONY: fuzz
+fuzz: ## Search each hand-written parser for FUZZTIME (default 30s a target)
+	@set -e; for pkg in $$(grep -rl '^func Fuzz' --include='*_test.go' . | xargs -n1 dirname | sort -u); do \
+	  for target in $$(go test -list '^Fuzz' $$pkg | grep '^Fuzz'); do \
+	    echo "== $$pkg $$target"; go test -run '^$$' -fuzz "^$$target\$$" -fuzztime $(FUZZTIME) $$pkg; \
+	  done; \
+	done
+
+# Needs the network: it downloads the tool and reads the vulnerability database (vuln.go.dev). It judges the
+# standard library of the toolchain go.mod names, which is what CI and the image build with.
+GOVULNCHECK_VERSION ?= v1.8.0
+.PHONY: vuln
+vuln: ## Known vulnerabilities the code can reach, in modules and the standard library
+	GOTOOLCHAIN=$$(sed -n 's/^toolchain //p' go.mod) go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
+
 arch-lint: ## go-arch-lint: the hexagonal dependency graph
 	@command -v go-arch-lint >/dev/null || { echo "go-arch-lint not installed: go install github.com/fe3dback/go-arch-lint@v1.19.0"; exit 1; }
 	go-arch-lint check
@@ -185,4 +203,4 @@ docs-links: ## Fail on a relative markdown link with no target on disk
 	if [ $$fail -eq 0 ]; then echo "links OK"; else echo "dangling links above"; exit 1; fi
 
 .PHONY: ci
-ci: lint-sql verify-schema docs-links proto-lint proto-check proto-breaking build test test-integration lint arch-lint e2e-list ## Everything CI runs today
+ci: lint-sql verify-schema docs-links proto-lint proto-check proto-breaking build test test-integration lint arch-lint vuln fuzz e2e-list ## Everything CI runs today

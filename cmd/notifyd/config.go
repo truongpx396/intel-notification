@@ -3,12 +3,15 @@ package main
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	notify "github.com/truongpx396/intel-notification"
+	"github.com/truongpx396/intel-notification/adapters/driving/httpapi"
+	"github.com/truongpx396/intel-notification/adapters/driving/natsingest"
 	"github.com/truongpx396/intel-notification/domain"
 )
 
@@ -17,13 +20,24 @@ import (
 // where its tokens are verified, which providers' credentials it may read, and where it listens.
 // Provider credentials are never here: channel_providers rows reference them (D31).
 type Config struct {
+	// LogLevel is the least severe thing the service logs.
+	LogLevel slog.Level
+
 	Engine notify.Config
+
+	// OwnerDSN, when set, is how the role that owns the schema connects. Only partitions are created and
+	// dropped with it (and `notifyd migrate` uses it), so that Engine.StoreDSN can name a role that reads and
+	// writes and owns nothing (D65).
+	OwnerDSN string
 
 	// HTTPAddr serves the recipient REST surface, the SSE relay, the operator routes and health.
 	HTTPAddr string
 	// GRPCAddr serves the producer and management surface. It is a capability to send as a product, so it
 	// belongs on an internal network.
 	GRPCAddr string
+	// MetricsAddr serves /metrics to the deployment's scraper, on a listener of its own and never on the
+	// recipient-facing one; empty serves none.
+	MetricsAddr string
 	// PublicURL is the address the REST surface has outside, where an unsubscribe link in an email points.
 	PublicURL string
 
@@ -46,17 +60,27 @@ type Config struct {
 	// JWKSTTL and JWKSMinRefetch are how long a realm's keys are used, and the shortest interval between two
 	// fetches of them (an unknown key id, a signature that stops verifying, a retry after a failure).
 	JWKSTTL, JWKSMinRefetch time.Duration
+	// MaxStreams and MaxStreamsPerRecipient bound the live streams this process holds at once.
+	MaxStreams, MaxStreamsPerRecipient int
 	// NATSReplicas is the replication of the ingest stream. JetStream with a replicated stream (R3) is what
 	// makes an acknowledged publish survive a node (bus-subjects.md); one replica is for development.
 	NATSReplicas int
+	// NATSConcurrency is how many messages of the ingest are handled at once, for each realm.
+	NATSConcurrency int
 
 	// Role is which loops this process runs: "all", "api" (the surfaces only) or "worker" (the dispatcher
 	// and the jobs only). Any number of each is safe: claims are leased and fenced.
 	Role            string
 	ProviderRefresh time.Duration
+	// ShutdownGrace bounds a stop: what is still in flight after it is abandoned and redelivered after its
+	// lease. It defaults to ClaimLease, which every send finishes within.
+	ShutdownGrace time.Duration
 	// AllowPrivilegedRole lets the service run as a role that bypasses row-level security. It exists for a
 	// throwaway development database and nothing else: with it, tenant isolation is not held.
 	AllowPrivilegedRole bool
+	// AllowNewerSchema starts the service against a database a newer build has migrated, which is how a
+	// binary is rolled back: migrations only go forward.
+	AllowNewerSchema bool
 }
 
 // RealmRef is a reference to a secret that belongs to one realm: a bearer token accepted on /admin routes, or
@@ -129,9 +153,11 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 
 	e := &c.Engine
 	e.StoreDSN = str("NOTIFY_PG_DSN", "")
+	c.OwnerDSN = str("NOTIFY_PG_OWNER_DSN", "")
 	e.RedisURL = str("NOTIFY_REDIS_URL", "")
 	num("NOTIFY_SHARDS", &e.Shards)
 	num("NOTIFY_CLAIM_BATCH", &e.ClaimBatch)
+	num("NOTIFY_DISPATCH_CONCURRENCY", &e.DispatchConcurrency)
 	num("NOTIFY_MAX_ATTEMPTS", &e.MaxAttempts)
 	num("NOTIFY_DIGEST_MAX", &e.DigestMax)
 	num("NOTIFY_UNREAD_CAP", &e.UnreadCap)
@@ -148,8 +174,16 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	e.DefaultLocale = str("NOTIFY_DEFAULT_LOCALE", "")
 	e.ListenNotify = flag("NOTIFY_LISTEN_NOTIFY")
 
+	level, levelErr := logLevel(getenv)
+	if levelErr != nil {
+		bad("NOTIFY_LOG_LEVEL", "%q is not debug, info, warn or error", getenv("NOTIFY_LOG_LEVEL"))
+	}
+	c.LogLevel = level
 	c.HTTPAddr = str("NOTIFY_HTTP_ADDR", ":8080")
 	c.GRPCAddr = str("NOTIFY_GRPC_ADDR", ":9090")
+	if c.MetricsAddr = str("NOTIFY_METRICS_ADDR", ":9100"); strings.EqualFold(c.MetricsAddr, "off") {
+		c.MetricsAddr = ""
+	}
 	c.PublicURL = strings.TrimRight(str("NOTIFY_PUBLIC_URL", ""), "/")
 	c.Role = strings.ToLower(str("NOTIFY_ROLE", "all"))
 	if c.Role != "all" && c.Role != "api" && c.Role != "worker" {
@@ -157,9 +191,13 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 	c.ProviderRefresh = time.Minute
 	dur("NOTIFY_PROVIDER_REFRESH", &c.ProviderRefresh)
+	if c.ProviderRefresh <= 0 {
+		bad("NOTIFY_PROVIDER_REFRESH", "must be positive")
+	}
 	c.AllowInsecureHTTP = flag("NOTIFY_ALLOW_INSECURE_HTTP")
 	c.DirectoryTLS = !flag("NOTIFY_DIRECTORY_INSECURE")
 	c.AllowPrivilegedRole = flag("NOTIFY_ALLOW_PRIVILEGED_DB_ROLE")
+	c.AllowNewerSchema = flag("NOTIFY_ALLOW_NEWER_SCHEMA")
 	c.RecipientAud = str("NOTIFY_RECIPIENT_AUDIENCE", "")
 	c.ProducerAud = str("NOTIFY_PRODUCER_AUDIENCE", "")
 	c.NATSURL = str("NOTIFY_INGEST_NATS_URL", "")
@@ -169,8 +207,21 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	if c.JWKSTTL <= 0 || c.JWKSMinRefetch <= 0 {
 		bad("NOTIFY_JWKS_TTL", "the keys' ttl and the refetch interval must both be positive")
 	}
-	c.NATSReplicas = 1
+	c.MaxStreams, c.MaxStreamsPerRecipient = httpapi.DefaultMaxStreams, httpapi.DefaultMaxStreamsPerRecipient
+	num("NOTIFY_MAX_STREAMS", &c.MaxStreams)
+	num("NOTIFY_MAX_STREAMS_PER_RECIPIENT", &c.MaxStreamsPerRecipient)
+	if c.MaxStreams <= 0 {
+		bad("NOTIFY_MAX_STREAMS", "must be positive")
+	}
+	if c.MaxStreamsPerRecipient <= 0 {
+		bad("NOTIFY_MAX_STREAMS_PER_RECIPIENT", "must be positive")
+	}
+	c.NATSReplicas, c.NATSConcurrency = 1, natsingest.DefaultWorkers
 	num("NOTIFY_INGEST_REPLICAS", &c.NATSReplicas)
+	num("NOTIFY_INGEST_CONCURRENCY", &c.NATSConcurrency)
+	if c.NATSConcurrency < 1 {
+		bad("NOTIFY_INGEST_CONCURRENCY", "must be positive")
+	}
 	if c.NATSReplicas < 1 || c.NATSReplicas > 5 {
 		bad("NOTIFY_INGEST_REPLICAS", "%d is not between 1 and 5", c.NATSReplicas)
 	}
@@ -203,6 +254,14 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 
 	c.OperatorTokens = parseRealmRefs(str("NOTIFY_OPERATOR_TOKENS", ""), c.Bindings.Realms(), func(msg string) { bad("NOTIFY_OPERATOR_TOKENS", "%s", msg) })
 	c.ResendWebhookSecrets = parseRealmRefs(str("NOTIFY_RESEND_WEBHOOK_SECRETS", ""), c.Bindings.Realms(), func(msg string) { bad("NOTIFY_RESEND_WEBHOOK_SECRETS", "%s", msg) })
+	c.ShutdownGrace = e.ClaimLease
+	if c.ShutdownGrace == 0 {
+		c.ShutdownGrace = notify.Config{}.WithDefaults().ClaimLease
+	}
+	dur("NOTIFY_SHUTDOWN_GRACE", &c.ShutdownGrace)
+	if c.ShutdownGrace <= 0 {
+		bad("NOTIFY_SHUTDOWN_GRACE", "must be positive")
+	}
 	for _, pair := range splitList(str("NOTIFY_UNSUBSCRIBE_KEYS", "")) {
 		id, ref, ok := strings.Cut(pair, "=")
 		if !ok || strings.TrimSpace(id) == "" || strings.TrimSpace(ref) == "" {

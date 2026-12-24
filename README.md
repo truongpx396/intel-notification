@@ -72,7 +72,7 @@
   to fan-out, persistence or preferences (NS-008).
 - 📏 **Bounded growth, everywhere.** Partitions, windows, or pending-only by construction.
 - 📜 **Spec-first.** A [constitution](.specify/memory/constitution.md), a normative
-  [specification](specs/001-notification-core/), 58 recorded decisions and 16 invariants — each decision
+  [specification](specs/001-notification-core/), 69 recorded decisions and 16 invariants — each decision
   names the failure it prevents.
 
 ---
@@ -212,11 +212,14 @@ make test              # unit tests: -race -shuffle=on, no Docker, no network
 make verify-schema     # migrations + schema assertions on a throwaway PostgreSQL 16 (Docker)
 make test-integration  # the adapters and use-cases against PostgreSQL 16 via Testcontainers (Docker)
 make test-pg-next      # both of those again on PostgreSQL 17 (Docker); CI runs 16 and 17
+make vuln              # known vulnerabilities the code can reach (needs the network)
+make fuzz              # search the hand-written parsers, 30s each (FUZZTIME=)
 make ci                # everything CI runs today
 ```
 
 To poke at the real infrastructure, start PostgreSQL and Redis alone, or the whole service-mode stack with `notifyd`.
-The compose file applies `migrations/` on first boot of an empty volume:
+The compose file creates the application role on the first boot of an empty volume, applies the schema as it with
+`notifyd migrate`, and seeds a local provider and topics:
 
 ```bash
 docker compose -f deploy/docker-compose.yml up -d postgres redis   # the infrastructure only
@@ -225,7 +228,7 @@ docker compose -f deploy/docker-compose.yml up --build            # and notifyd,
 
 | Service | Port | Notes |
 |---|---|---|
-| PostgreSQL 16 | `5432` | database `notify`; the superuser `postgres` builds the schema on first boot and hands it to the application role `notify_owner`, which `notifyd` connects as (it refuses a role that bypasses row-level security) — see [`deploy/initdb`](deploy/initdb) |
+| PostgreSQL 16 | `5432` | database `notify`; the first boot creates two roles ([`deploy/initdb`](deploy/initdb)): `notify_owner`, which the `migrate` service builds the schema as and `notifyd` makes partitions with, and `notify_app`, which `notifyd` serves as and which owns nothing ([security.md](docs/security.md#the-database-role)) |
 | Redis 7 | `6379` | `noeviction` on purpose: an evicted quota counter would silently raise a tenant's ceiling |
 | Mailpit | `8025` / `1025` | only with `--profile e2e`; captures outgoing mail for the Playwright suite |
 | `notifyd` | `8080` / `9090` | the service ([`cmd/notifyd`](cmd/notifyd)): REST and SSE on 8080, gRPC on 9090 (an internal network in production). Configured by the environment in [`.env.example`](.env.example) and [docs/configuration.md](docs/configuration.md) |
@@ -284,7 +287,7 @@ quotas := postgres.NewQuotas(pool)
 stream := redis.NewStream(rdb)
 
 channels.Register(inapp.New(stream))                     // adding a channel is a line, not a refactor
-channels.Register(email.New(mailer, topics, links))
+channels.Register(email.New(mailer, links))
 
 deps := app.Deps{
     Channels: channels, Topics: topics, Renderer: renderer, Addresses: addresses,
@@ -360,8 +363,8 @@ as the intended interface, but does not exist in code:
 > drops tables. The preflight's PostgreSQL reading is held on 16 and on 17, and its filter for vacuum's own workers is run
 > against rows made for it ([T040a](specs/001-notification-core/tasks.md)).
 
-Two suites prove these, both **as the table owner** — the role a worker actually uses, neither
-superuser nor BYPASSRLS:
+Two suites prove these, both **as the table owner** — neither superuser nor BYPASSRLS, and the role that only
+`FORCE` holds to the policies:
 
 - `make verify-schema` applies the migrations to a throwaway PostgreSQL 16 and asserts what the schema
   alone holds: constraints, forced row-level security, key spaces.
@@ -499,7 +502,7 @@ Run `make help` for the live list.
 │   └── 002-escalation-workflows/
 ├── docs/                integration-guide, configuration, operations, security, testing, mutations
 ├── e2e/                 Playwright suite, run against the compose stack
-├── deploy/              Dockerfile, docker-compose.yml and initdb (the application role, the schema, local seeds)
+├── deploy/              Dockerfile, docker-compose.yml, initdb (the application role) and seed (local provider and topics)
 ├── design-system/       reference inbox and preferences UI a host builds on the REST contract
 ├── .specify/            the constitution
 ├── .github/workflows/   ci.yml, provider.yml
@@ -562,7 +565,8 @@ non-goals live in [ROADMAP.md](ROADMAP.md).
 | `make arch-lint` says `go-arch-lint not installed` | `go install github.com/fe3dback/go-arch-lint@v1.19.0` |
 | `make e2e-list` fails to typecheck | Use Node 24 (`e2e/.nvmrc`); the target runs `npm ci` first |
 | `make test-provider` skips or fails | It needs `NOTIFY_PROVIDER_RESEND_API_KEY` and spends a real provider's quota; it is not part of `ci` |
-| `notifyd` exits at start saying its database role bypasses row-level security | It must connect as the application role, not a superuser. The compose stack creates `notify_owner` on first boot of an empty volume; an old volume made before that needs `docker compose down -v` |
+| `notifyd` exits at start saying its database role bypasses row-level security | It must connect as the application role, not a superuser. The compose stack creates its roles on first boot of an empty volume; an old volume made before that needs `docker compose down -v` |
+| `migrate` fails saying the schema has no record, or is not this build's | A volume made before the migration runner, or from files since rewritten (before the first tag they are rewritten in place): `docker compose down -v` |
 | A new table fails `verify-schema` TEST 5 | A migration that adds a table holding `recipient_id` must be scoped by RLS or declared worker-only in `scripts/verify-schema.sql` |
 | `make lint` fails on `depguard` | A layer imported something it must not: adapters may not import `app`; `domain`, `ports` and `app` may not import pgx, go-redis, `net/http` or grpc; nothing imports `github.com/aisat/...`. See [.go-arch-lint.yml](.go-arch-lint.yml) |
 | `make docs-links` reports a dangling link | A relative markdown link has no target on disk — run it after moving or renaming a file |
@@ -579,7 +583,7 @@ non-goals live in [ROADMAP.md](ROADMAP.md).
 | [specs/001-notification-core/](specs/001-notification-core/) | the normative specification |
 | [constitution](.specify/memory/constitution.md) | the principles every decision is held to; first in the order of authority |
 | [contracts/notification-ports.md](specs/001-notification-core/contracts/notification-ports.md) | every port, the 16 invariants, the dispatcher algorithm, contract tests, the gRPC surface |
-| [design-decisions.md](specs/001-notification-core/design-decisions.md) | 58 decisions, each with what it prevents — D16–D37 from the architecture review, D38 from measurement, D39–D58 from building the stages |
+| [design-decisions.md](specs/001-notification-core/design-decisions.md) | 69 decisions, each with what it prevents — D16–D37 from the architecture review, D38 and D69 from measurement, D39–D68 from building the stages and reviewing what was built |
 | [data-model.md](specs/001-notification-core/data-model.md) | tables, keys, RLS, state transitions, retention |
 | [plan.md](specs/001-notification-core/plan.md) | build order and the capacity model |
 | [tasks.md](specs/001-notification-core/tasks.md) | the task list, how a task is worked, and traceability |

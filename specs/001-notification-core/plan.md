@@ -7,7 +7,7 @@
 
 | | |
 |---|---|
-| **Language** | Go 1.26 (toolchain `go1.26.8`) |
+| **Language** | Go 1.26 (toolchain `go1.26.12`) |
 | **Module** | `github.com/truongpx396/intel-notification` |
 | **Stores** | PostgreSQL 16 (durable: inbox, queue, history, catalog, state transitions), Redis 7 (pre-check, live stream, quota counters — all reconstructible) |
 | **Bus** | None required. Optional ingest adapter for NATS JetStream ([bus-subjects.md](contracts/bus-subjects.md)) |

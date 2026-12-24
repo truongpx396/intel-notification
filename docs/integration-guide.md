@@ -100,6 +100,15 @@ Run every channel through `ChannelContract` before registering it, and against t
 In service mode, a channel is a `channel_providers` row: provider, priority, non-secret config, and a
 `secret_ref`. Two rows for one channel give you provider failover.
 
+| Provider | `config` | `secret_ref` points at |
+|---|---|---|
+| `smtp` | `addr` (host:port), `from`, `require_tls`, and `username` for a relay that needs a sign-in | the password; with a `username` only, and only with `require_tls` |
+| `resend` | `from`, `base_url` (optional) | the API key |
+| `webhook` | none | the signing secret |
+
+An `smtp` row that names half a sign-in, or signs in without `require_tls`, is not built, and the operator route
+for providers says why.
+
 ## 4. Implement the template seam — and send data, not copy
 
 Producers send `Data`; templates own the words:
@@ -117,7 +126,19 @@ One `TemplateRenderer` handles every topic, channel and locale — your own, or 
 rendered at read time in the viewer's locale, so changing a template changes how existing items read.
 `Title` and `Body` still exist, as fallback copy for topics you have not templated yet.
 
+An email body is HTML, and everything the data carries is escaped where it is written, the fallback copy included, so
+a user's words show as words. Write markup in the template, never in `Data`. HTML comments in a template are
+removed, conditional comments included.
+
 ## 5. Wire the driven ports (library mode)
+
+Apply the schema first, over a connection of its own, and check it where your host starts
+([D61](../specs/001-notification-core/design-decisions.md#d61)):
+
+```go
+if _, err := migrations.Apply(ctx, conn); err != nil { … } // or `notifyd migrate` as the owner role
+if err := migrations.Check(ctx, pool); err != nil { … }    // behind, ahead or changed
+```
 
 ```go
 pg := postgres.NewAll(pool)
@@ -150,6 +171,12 @@ _, err := eng.Notifier.NotifyTx(ctx, tx, n)
 tx.Commit(ctx)
 ```
 
+Use READ COMMITTED, PostgreSQL's default. In a REPEATABLE READ or SERIALIZABLE transaction, a key that another
+transaction committed after yours took its snapshot is not answered as a replay: the call fails with PostgreSQL's
+serialization failure (SQLSTATE `40001`, reachable with `errors.As` on `*pgconn.PgError`) and your transaction is
+aborted. Run the whole transaction again, as for any serialization failure, and it gets the replay. Nothing is
+ever written twice.
+
 Otherwise you have a dual write: commit then crash before `Notify`, and the notification is lost
 ([D28](../specs/001-notification-core/design-decisions.md#d28)). If you cannot share a transaction — service
 mode, or a different database — call `Notify` after commit with a deterministic `IdemKey`, and retry it
@@ -179,9 +206,10 @@ selectors; without it only an inline list of at most `MaxInlineRecipients` is ac
 
 ## 8. Service mode, end to end, from any language
 
-1. Get a producer credential bound to your realm.
+1. Apply the schema with `notifyd migrate`, and get a producer credential bound to your realm.
 2. `Catalog.UpsertTopic` for each topic; `Catalog.PutTemplate` + `ActivateTemplate` for each
-   (topic, channel, locale).
+   (topic, channel, locale). Each is usable at once; a later change reaches the other replicas of the
+   service within ten seconds ([D66](../specs/001-notification-core/design-decisions.md#d66)).
 3. `Catalog.PutAddresses` whenever a user's email, phone or devices change.
 4. Optionally implement the `Directory.ResolveAudience` service, if you broadcast to selectors rather
    than lists.
@@ -218,12 +246,25 @@ Tick per host. This is the originating design's checklist, extended by the revie
 - [ ] **Badge recomputed** — the unread count comes from the store and is bounded
       ([D15](../specs/001-notification-core/design-decisions.md#d15)).
 
+## A replay that says something else
+
+A key names one event. A second call with the same key writes nothing and returns `Applied: false`, which is how
+a retry is safe. If what the call says (topic, title, body, data or payload; for a broadcast also its audience or
+recipients) is not what the key was accepted for, the receipt also has `ContentMismatch: true`
+(`content_mismatch` over gRPC and REST): that notification will not be delivered. It is not an error
+([D68](../specs/001-notification-core/design-decisions.md#d68)).
+
+Treat it as a bug in how the key is built, unless your retries compose their content afresh. Alert on
+`notify_idempotency_mismatch_total` ([operations](operations.md#metrics)), which counts it whether or not a
+producer reads its receipts.
+
 ## Common mistakes
 
 | Mistake | Consequence |
 |---|---|
 | Taking `Recipient` from request content instead of the trusted session | Delivery redirection — an attacker notifies someone else (NR-009) |
 | Omitting `IdemKey`, or deriving it non-deterministically | Duplicates on every retry; NR-002 is forfeited for that notification |
+| Using one `IdemKey` for two events | The second is never delivered; only `ContentMismatch` and its counter say so |
 | Calling `Notify` after your commit with no retry | A crash in between loses the notification. Use `NotifyTx`, or retry from your own outbox |
 | Passing copy in `Title`/`Body` instead of `Data` | No localization, no branding, and template changes never reach the inbox |
 | Returning one address per channel | Only one of a user's devices is ever notified |

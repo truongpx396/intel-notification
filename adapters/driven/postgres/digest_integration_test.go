@@ -15,7 +15,7 @@ import (
 func member(recipient string) domain.DigestMember {
 	return domain.DigestMember{
 		Identity: ident("w1", recipient), Topic: "ingestion_complete", Channel: "email",
-		Shard: 3, NotificationID: newUUID(),
+		Shard: 3, NotificationID: newUUID(), NotificationCreatedAt: fixtureDay,
 	}
 }
 
@@ -100,5 +100,19 @@ SELECT count(*), coalesce(sum(member_count), 0), coalesce(max(member_count), 0),
 	if members != writers || largest > perWindow || open > 1 || windows != 4 {
 		t.Fatalf("windows=%d members=%d largest=%d open=%d; want 4 windows holding all %d, none over %d, at most one open",
 			windows, members, largest, open, writers, perWindow)
+	}
+}
+
+// R-27. A member with no created_at could never be read back, so it is refused where it is added.
+func TestADigestMemberWithNoCreatedAtIsRefused(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	m := member("u1")
+	m.NotificationCreatedAt = time.Time{}
+	if _, err := e.s.AppendDigest(t.Context(), m, time.Hour, 10); err == nil {
+		t.Error("a member with no created_at was added")
+	}
+	if n := e.count(`SELECT count(*) FROM digest_buffer`); n != 0 {
+		t.Errorf("%d windows opened for it, want none", n)
 	}
 }

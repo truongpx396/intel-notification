@@ -16,7 +16,7 @@ Four kinds of entry carry a tag:
 - **measured** comes from running the system rather than reading it: D38, and the amendments marked on
   D19 and D20. Each states what was run and what was not.
 - **built** comes from implementing a stage and finding the specification silent where the code had to
-  choose: D39–D58. Each names the test that holds the choice, so a later reader can tell what was
+  choose: D39–D69. Each names the test that holds the choice, so a later reader can tell what was
   decided from what merely happened.
 
 Every entry that claims a property names the test that asserts it: a schema test (`TEST n` in
@@ -369,6 +369,13 @@ re-reading under RLS means that even a misrouted or forged nudge yields zero row
 inherits the data layer's isolation instead of needing its own. The braces are a Redis Cluster hash
 tag, so sharded pub/sub (`SPUBLISH`) keeps one recipient's stream on one slot.
 
+The subscriptions of a process share a connection to each server, one `SSUBSCRIBE` for each identity however many
+of its clients are connected, so a subscriber's isolation is the key's and not the connection's: a message is
+handed to the subscribers of the channel it names and to no other. The connection is one so that a few thousand
+open tabs, or one session opening streams in a loop, cannot take every connection Redis has, and with it the
+pre-check, the quota counter and everyone else's nudges. For the same reason a surface bounds the streams it
+holds, for one recipient and in all.
+
 Verified: `StreamIsolationContract` ([notification-ports.md](contracts/notification-ports.md#contract-tests)).
 
 ## D17 — The worker runs under row-level security, and can · *review*
@@ -541,7 +548,10 @@ keep fresh ones).
 - The dispatcher **polls** each shard adaptively: immediately again after a full batch, backing off to
   `PollInterval` (default 500 ms) when a shard is empty. When `Notify` commits in a process that also
   runs a dispatcher, it wakes that dispatcher in memory.
-- A transactional `NOTIFY` wakeup is optional (`ListenNotify`, off by default).
+- A transactional `NOTIFY` wakeup is optional (`ListenNotify`, off by default). A listening session that
+  cannot be had, or that is lost, is asked for again with a wait that doubles from 100 ms to 30 s, and the
+  loss is reported once; a session that held for 30 s starts the wait over. Without that, one connection
+  blip leaves the process polling for the rest of its life, and nothing says so again.
 - Scheduled work — retention, digest flush, idempotency expiry, quota rollover — is single-owner through
   row leases in `notify_job_leases`, not through a broker tick.
 
@@ -799,8 +809,17 @@ of the identity. `channel_suppressions` is keyed by `address_hash`, never the ad
 holds only hashed keys, and the pre-check's entries for the recipient's keys are forgotten with the rest
 ([D51](#d51)).
 
+**Copies of an identity outside those tables.** An inline broadcast list names its recipients in one
+`jsonb` column. Erasing one rewrites the lists of their tenant without them, moves a list's cursor back by
+what was removed before it, so that no one is skipped, and takes the broadcast's lease, so that a page read
+from the old list commits nothing; a completed broadcast keeps no list at all. A bus message the ingest gave
+up on names a person in its body, so it is recorded under them and erased with them; one that does not name both
+is kept only as a hash and a size. The copy published to the dead-letter subject is the bus's and expires
+with the stream's `MaxAge`.
+
 **Alternative.** The first version had no erasure path, kept dead-letter payloads with content, and
-stored suppressed addresses in plaintext indefinitely.
+stored suppressed addresses in plaintext indefinitely. Excluding broadcast lists and poison from erasure
+and waiting for them to expire was rejected: a broadcast that never completes never expires.
 
 **What goes wrong without it.** A GDPR erasure request had no answer short of hand-written SQL across ten
 tables, some partitioned. Deleting a person who complained would also delete their suppression and
@@ -809,7 +828,10 @@ is retained on the legitimate basis of honoring the objection.
 
 Verified: `TestErase` — no table that can hold a recipient, read from the catalog rather than from
 the code's own list, keeps a row of u9; u1 is untouched; the suppression survives; the erasure is
-recorded by hash. TEST 11 — suppressions and erasure records hold hashes, not identities.
+recorded by hash. `TestEraseRemovesTheRecipientFromBroadcastLists`, `TestACompletedBroadcastKeepsNoRecipients`,
+`TestEraseRemovesPoisonThatNamesTheRecipient`, `TestPoisonIsRecordedUnderWhoTheBodyNames` and
+`TestPoisonIsParkedOnceAsABusDeadLetter` — the copies outside those tables. TEST 11 — suppressions and
+erasure records hold hashes, not identities.
 
 ## D36 — The capacity envelope is stated, and so is the next step · *review*
 
@@ -1009,6 +1031,10 @@ record and not in silence:
   resolved, so a bounce that lands while a delivery waits for its retry is honoured.
 - **A claimed batch is handled concurrently**, one goroutine per claim, and a handler's panic is raised again
   in the caller's goroutine once the others have finished.
+- **`Run` is a bounded pool, not a batch at a time.** It claims for at most `DispatchConcurrency` deliveries in
+  flight (default `ClaimBatch`), asking each shard in turn for no more than are free, so one send that takes its
+  whole timeout holds one place and not every shard's next claim, and no claim's lease runs while it waits for
+  one. A write that fails makes the pass count as idle. `Drain` still handles one batch and returns.
 
 **Alternative.** The ceiling enforced only where a failure is recorded, which is how the contract's list of
 steps reads. Faults in ports terminal (`no_address` for an address book that is down, `rejected` for a
@@ -1662,11 +1688,15 @@ that is acknowledged like a success. The realm is the subject's and a realm in t
 subject's tenant token must name the payload's tenant. A message that can never succeed (no `idem_key`, not a
 notification, an empty tenant or recipient, a tenant the subject does not name, a topic nobody registered, a
 refusal of the engine's) is **recorded** as a `dead_letters` row with source `bus` and reason `poison`, **told** to
-operators on `notify.ingest.dlq.<realm>`, and only then **terminated**; so a table or a subject that is down is a
+operators on `notify.dlq.<realm>` (a stream of its own, `NOTIFY_DLQ`, so that no ingest consumer can be handed a copy),
+and only then **terminated**; so a table or a subject that is down is a
 redelivery and nothing is ever terminated unrecorded. A transient failure is redelivered until `MaxDeliver` and is
 then poison. A shutdown mid-message settles nothing. A subject that names no realm is terminated and reported,
 because there is nothing to park it under. The stream is replicated (R3) for the durability NS-003 asks of an
-ingest bus, and one replica is for development.
+ingest bus, and one replica is for development. Each realm's ingest handles `NOTIFY_INGEST_CONCURRENCY` messages at
+once and takes no more than twice that from the server: a `Notify` is several round trips, so one at a time a realm took
+a hundred or two a second however many were waiting. Order is not kept, and nothing needs it: each message is
+idempotent on its own key.
 
 **Alternative.** Acknowledge on receipt, and retry in the adapter.
 
@@ -1680,6 +1710,267 @@ Held by `TestTheAcknowledgementWaitsForTheCommit`, `TestAMessageIsNeverTerminate
 real PostgreSQL and a real JetStream, `TestAKillBeforeTheCommitIsARedeliveryAndNotifiesOnce`,
 `TestALostAcknowledgementIsAReplayAndNotifiesOnce` and
 `TestOverARealJetStreamAMessageDeliveredTwiceNotifiesOnceAndPoisonDoesNotBlock`.
+
+## D59 — Every send is bounded by the lease it was claimed under · *review*
+
+**Decision.** A claim's work, from its load to its send, runs under one deadline: `ClaimLease` less a fifth of it, or
+less thirty seconds when that is smaller, counted from before the claim was made. A send still running at the
+deadline is cancelled and recorded as a retry while the lease is still held. A failover chain gives each provider an
+equal share of the time left among those not yet tried, the last one all that remains.
+
+**Alternative.** State that `ClaimLease` must exceed the slowest send and leave it to the operator, or refuse at
+start-up a configuration whose worst-case chain exceeds the lease.
+
+**What goes wrong without it.** A send that outlives its lease is claimed again and sent by a second worker while the
+first is still sending: a duplicate on every channel that cannot tell, reported only afterwards as
+`notify.lease.lost`. A failover of two SMTP relays and an HTTP provider could take most of the default lease, and
+three relays more than it. A start-up check reads configured timeouts and not what a slow relay does, and cannot see
+a channel a host wrote.
+
+Held by `TestASendThatOutlivesItsBudgetIsRetriedUnderTheHeldLease` and `TestEachProviderGetsAShareOfTheTimeLeft`.
+
+## D60 — A channel declares what its body is, and an HTML body escapes what the data carries · *review*
+
+**Decision.** `ChannelCapabilities.BodyFormat` is `text` (the zero value) or `html`; the email channel declares
+`html`. The renderer runs an HTML channel's body template with `html/template`, under the same closed function map
+and the same restrictions (D55), so what the data carries is escaped for the place it is written to; the subject and
+the structured data are not markup and are not escaped. With no template, the fallback `Body` is escaped and its
+line breaks kept. The catalog checks an HTML channel's body can be escaped when it is saved, without executing it.
+A composite channel is `html` if any member is.
+
+**Alternative.** Escape in the email channel, or ask producers to send data that is already safe.
+
+**What goes wrong without it.** `Notification.Data` is producer-supplied and routinely carries an end user's words: a
+display name, a comment, a project title. Inserted verbatim into HTML, a user who names themselves
+`<a href="https://evil.example">Reset your password</a>` gets that link mailed, from the product's own domain, to
+everyone notified about them. A channel cannot escape what it is handed, because it cannot tell the template's
+markup from the data's; only the renderer can, and it needs to be told what the body is.
+
+**What it costs.** `html/template` removes HTML comments, conditional comments for old mail clients included, and
+filters a `javascript:` URL in an `href` to `#ZgotmplZ`.
+
+Held by `TestAnHTMLBodyEscapesWhatTheDataCarries`, `TestTheFallbackCopyIsEscapedForAnHTMLChannel`,
+`TestCatalogRefusesAnHTMLTemplateThatCannotBeEscaped` and
+`TestEmailDeclaresWhatItIsAndTakesItsDedupFromTheProvider`.
+
+## D61 — A schema is applied by a runner that records it, and a binary runs only against its own · *built*
+
+**Decision.** `migrations.Apply` brings a database to the schema the build embeds. It keeps
+`notify_schema_migrations(version, name, checksum, applied_at)`, holds a PostgreSQL advisory lock for the run so
+replicas that migrate at once apply each file once, and commits each file together with its record, so a run that
+fails leaves the database at the last file that succeeded. `notifyd migrate` runs it, with `NOTIFY_PG_DSN` alone;
+the role that runs it owns what it creates, and the connection is its own session, not one borrowed from a pooler
+that works by transaction. `notifyd` checks the record as it starts, and refuses a database that is behind the
+build, or whose applied files are not the build's (another checksum or name), or that a newer build has migrated.
+`NOTIFY_ALLOW_NEWER_SCHEMA` starts it against a newer one, which is how a binary is rolled back: migrations only go
+forward. A library host calls `migrations.Apply` and `migrations.Check` itself.
+
+**Alternative.** The first boot of a database applied the files with `psql`, with no record.
+
+**What goes wrong without it.** After the first `v*` tag a migration is immutable and every change is a new file,
+and nothing would apply `0004_*.sql` to a live database, so the first upgrade is by hand. A binary that meets a
+schema without its new table fails on the first request that needs it, not as it starts, and one that was changed
+by hand since it was applied is a schema nobody tested.
+
+**What it costs.** A database built from a pre-release checkout, whose files were rewritten in place, is refused as
+changed and has to be rebuilt, and so is one built without the runner. The service cannot start until `migrate` has
+run.
+
+Held by `TestApplyBringsAnEmptyDatabaseToTheSchemaOnce`, `TestAnAppliedMigrationThatIsNotThisBuildsIsRefused`,
+`TestTwoRunnersApplyEachMigrationOnce`, `TestAFailedMigrationLeavesNothingBehind`,
+`TestASchemaWithNoRecordIsNotAppliedOver`, `TestTheServiceRefusesASchemaThatIsNotItsOwn` and
+`TestTheMigrateCommandBuildsTheSchema`.
+
+## D62 — Readiness asks only for what nothing works without · *built*
+
+**Decision.** `/readyz` is `503` when PostgreSQL does not answer or this month's partitions are missing, and only
+then. Redis is checked too, but its failure leaves the answer `200` and names it: `{"status":"ok",
+"degraded":["redis"]}`. It is reported once when it goes down and measured as `notify.dependency.up`. A
+dependency that only degrades is given half a second, and the probe does not wait for a client that ignores its
+deadline. Starting a replica still requires Redis to answer, so a wrong address fails loudly.
+
+**Alternative.** Every dependency fails readiness, which is what the surface did.
+
+**What goes wrong without it.** The fast paths exist to make losing Redis cost speed and not correctness
+(constitution VII): the pre-check misses, quotas fail open, the live stream answers `503` on its own and counts are
+read from the store. With Redis in readiness, one Redis blip makes every replica unready at once, the load balancer
+drops all traffic, and `Notify` and inbox reads that would have worked fail.
+
+**What it costs.** An operator who watches readiness alone does not see Redis down; the alarm is on the gauge. A
+replica serves live streams that cannot subscribe, and they are refused until Redis is back.
+
+Held by `TestReadyzStaysReadyWithoutADependencyItCanServeWithout`,
+`TestReadyzDoesNotWaitForACheckThatIgnoresItsDeadline` and `TestTheServiceStaysReadyWithoutRedis`.
+
+## D63 — A unit of quota is spent by a send the provider answers, not by an attempt · *review*
+
+**Decision.** The dispatcher still takes the unit at step 5, before rendering, so that a spent budget defers before any
+work is done. It gives the unit back with `QuotaCounter.Refund` unless the send ends on the provider's answer:
+`delivered`, `suppressed` or `rejected`. A render failure, a channel that asks for a retry, a transport error, a panic,
+a spent send budget and a message with nothing to say all refund. `Take` reports the end of the window it counted in and
+`Refund` takes that back, so a unit taken at 12:59 and refunded at 13:00 goes to the 12:00 hour and to the day, never to
+the new hour. A refund that fails is reported and not retried.
+
+**Alternative.** Take just before `Deliver`, after rendering; or keep every unit and say that attempts are charged.
+
+**What goes wrong without it.** Every retry spends a unit. A provider that answers `Retry` for an hour drains a tenant's
+budget with deliveries it never sent: with 10,000 an hour and 500 waiting, twenty rounds of retries spend all of it, and
+when the provider returns, everything is deferred to the next window. Taking later alone would not help, since the
+transport error and the channel's own retry happen after the take.
+
+**What it costs.** A second Redis call for each attempt that fails. A worker killed between the take and the record keeps
+its unit until the window ends, so the count errs toward sending less. A send the provider accepted whose answer was lost
+is refunded and charged once when it is confirmed, so the count can be one short of what the provider saw.
+
+Held by `TestAUnitIsSpentOnlyByASendTheProviderAnswersForGood`, `TestRetriesLeaveTheBudgetUnchanged`,
+`TestARefundThatFailsIsReportedAndDoesNotHoldTheDelivery`, `QuotaContract` (on the fake and on Redis) and
+`TestARefundReturnsTheUnitToItsOwnWindows`.
+
+## D64 — A broadcast page is read and written as one, and broadcasts take turns · *measured*
+
+**Decision.** The expander plans a page together: the topic is looked up once, the recipients' preferences and
+schedules are read with `PreferenceStore.ResolveMany` and `ScheduleMany`, and each channel's budget is peeked and its
+policy read once. `CommitBroadcastPage` sends every guard in one batch and everything else in a second, each statement
+under its own recipient's scope; only digest appends go one at a time. A lease takes the pending broadcast that has
+waited longest for a turn (`last_leased_at`, never leased first, then oldest), and each lease is a turn.
+
+**Alternative.** Read and write one recipient at a time, and lease the oldest broadcast until it is done. One query
+with `= ANY(...)` for the page's preferences was not possible: a recipient's rows are behind a row-level security policy
+that admits one recipient at a time, and it stays that way.
+
+**What goes wrong without it.** A page of 500 recipients was some 4,000 round trips, so an audience of a million took
+hours a worker, and because the oldest broadcast was always leased first, one tenant's large broadcast held back every
+broadcast created after it, from any tenant, until it finished.
+
+**Measured** (`BenchmarkBroadcastPage`, a page of 500 email recipients, PostgreSQL 16 in a container on a laptop):
+545 ms (1,091 µs a recipient) before, 62 ms (125 µs) after. A local database hides most of the gain: with a network
+round trip of a millisecond, the old page costs about four seconds more and the new one a few milliseconds.
+
+**What it costs.** Two more methods on `PreferenceStore`. A broadcast is finished later when others are waiting, since
+it shares the workers with them. A page whose lease lapsed waits behind the others before it is taken again.
+
+Held by `TestAPageReadsEachPortOnceAndNotOncePerRecipient`, `TestAPagePlansEachRecipientAsTheirOwnNotifyWould`,
+`TestAPageThatCannotReadItsPreferencesCommitsNothing`, `PreferenceStoreContract` (the fake and PostgreSQL),
+`TestABroadcastPageCostsAFewRoundTripsWhateverItHolds`, `TestReadingAPagesPreferencesCostsAFewRoundTrips`,
+`TestPendingBroadcastsTakeTurnsAPageAtATime` and `TestABroadcastWhosePageFailedWaitsBehindTheOthers`.
+
+## D65 — The role that serves is not the role that owns · *review*
+
+**Decision.** A deployment may give `notifyd` two connections: `NOTIFY_PG_DSN`, a role with `SELECT`, `INSERT`,
+`UPDATE` and `DELETE` by the owner's default privileges and nothing else, which serves every request and dispatch;
+and `NOTIFY_PG_OWNER_DSN`, the schema's owner, used only to create and drop partitions (`postgres.WithOwnerPool`)
+and by `notifyd migrate`. The owner's connection is checked at start: it must own the schema and must not bypass
+row-level security; an `api` process does not open it. A serving role that owns the schema, or can become the role
+that does, is warned about. One role alone keeps working.
+
+**Alternative.** One role, the owner, held to the policies by `FORCE` ([D17](#d17)). Or partition DDL behind
+`SECURITY DEFINER` functions, which would put the maintenance back into the database ([D37](#d37)).
+
+**What goes wrong without it.** `FORCE` holds an owner to a policy and lets the same owner remove it. One injected
+statement, `ALTER TABLE notifications NO FORCE ROW LEVEL SECURITY` or `DROP POLICY`, turns off isolation for every
+recipient of every tenant, and nothing fails: the queries that relied on it go on returning rows, now everyone's.
+
+**What it costs.** A second role and connection to set up, and a second pool in the workers. A process that holds
+both credentials is protected from what a statement can do, not from being taken over: keeping the owner's
+credential off the request path means running the API and the workers apart.
+
+Held by `verify-schema.sql` TEST 16, `TestPartitionsAreMadeAndDroppedAsTheOwner`,
+`TestTheServiceServesAsARoleThatDoesNotOwnTheSchema`, `TestTheServiceWarnsWhenTheServingRoleOwnsTheSchema`,
+`TestTheServiceChecksTheOwnersRole` and `TestTheMigrateCommandPrefersTheOwnersAddress`.
+
+## D66 — What is read often and changes rarely is kept for a short while · *measured*
+
+**Decision.** A service keeps each topic's definition (`adapters/driven/cache`, over `TopicRegistry`) and which
+template version answers a request (`postgres.WithTemplateTTL`) for ten seconds, and each template it parsed.
+A change made through a replica is seen by that replica's next call; one made through another, within the ten
+seconds. A topic or template that was not found is not remembered. A parsed template is used only for the text
+it was parsed from. The dispatcher puts the topic's `essential` on the `Delivery`, so a channel reads no
+registry.
+
+**Alternative.** Read at every use, as before. Or invalidate across replicas with `LISTEN`/`NOTIFY` or Redis
+pub/sub, which is more to fail for a catalog that changes a few times a day.
+
+**What goes wrong without it.** Every notification read its topic, every inbox read and every email read it
+again, and every render read and parsed its template: queries for data that had not changed, on the path that
+has to keep up with the queue.
+
+**Measured** (`BenchmarkTemplateRender`, one HTML email with structured data, PostgreSQL 16 in a container on a
+laptop): 214 µs and 416 allocations a render before; 168 µs and 127 allocations asking every time (the parsed
+template kept); 3.5 µs and 82 allocations within the TTL.
+
+**What it costs.** Up to ten seconds in which another replica plans or renders with what was there before. A
+topic made essential is honoured there that much later; so is a template activated to fix a mistake.
+
+Held by `TestTheTopicCacheRunsTheRegistryContract` and the tests beside it, `TestTheRendererKeepsTheActiveVersionForItsTTL`,
+`TestTemplatesWithATTLRunTheRendererContract`, `TestATopicChangedThroughTheServiceIsSeenAtOnce` and
+`TestADeliveryCarriesWhetherItsTopicIsEssential`.
+
+## D67 — Retention has a floor, and no duration is negative · *review*
+
+**Decision.** `Config.Validate` refuses a duration that is not positive, a `RetentionWindow` under 30 days, any
+retention window shorter than `IdempotencyWindow`, and a `BackoffCeiling` over it.
+
+**Alternative.** Accept any duration and let the operator mean it.
+
+**What goes wrong without it.** The retention job drops every partition that is wholly older than `now` less the
+window. With `-90d` the cutoff is in the future and every past month of the inbox, the delivery history and the
+dead letters goes on the next pass; `90h` typed for 90 days does nearly the same. A window shorter than the
+idempotency window also lets a replay answer with a notification that has been retired.
+
+**What it costs.** A deployment that set a retention under a month on purpose is refused at start. Partitions are
+months, so such a window never kept less than a month anyway.
+
+Held by `TestConfigValidate`.
+
+## D68 — A key used for something else is a replay that says so · *review*
+
+**Decision.** A replay whose content differs from what its key was accepted for is still a replay: nothing is
+written, no error is returned, and `ContentMismatch` is true on the receipt (`content_mismatch` on both wires).
+The engine counts it as `notify.idempotency.mismatch`, labelled by realm. What is compared is what the
+notification says: topic, title, body, data and payload. A broadcast compares the same with its audience or its
+recipients, in any order. The times, the priority and the attributes are left out, because a retry of one event
+may change them. The guard compares against the stored inbox row or broadcast row, so the schema does not change;
+the pre-check, which never reaches the guard, holds a fingerprint of the content beside the id.
+
+**Alternative.** Refuse the call, with a conflict error and `409`, as payment APIs do. NR-002 says a replay
+reports itself as a replay and not as an error, and a producer that composes its copy again on a retry (a count,
+a balance, a relative date) would be refused for an event that had been accepted.
+
+**What goes wrong without it.** A producer with a bug in its key, a constant one at worst, has every later
+notification dropped, and every call answers as a successful retry. Nothing says so, anywhere.
+
+**What it costs.** The producer has to read the flag, or somebody has to watch the counter: nothing is refused.
+A retry that composes its content again is flagged although nothing is wrong. A replay whose inbox row retention
+has removed cannot be compared and reads as the same.
+
+Held by `NotifierContract`, `TestAReplayThatSaysSomethingElseSaysSo`,
+`TestABroadcastReplayThatSaysSomethingElseSaysSo`, `TestAPreCheckHitSaysWhenTheContentIsNotWhatTheKeyWasAcceptedFor`
+and `TestAReusedKeyIsSaidToTheProducerAndScrapedFromMetrics`.
+
+## D69 — A claim takes its shard's critical rows first · *measured*
+
+**Decision.** `Queue.Claim` leases the due critical rows of the shard, oldest first, and fills what is left of the
+batch with the rest, oldest first. A partial index, `(shard, next_attempt_at) WHERE priority = 'critical'`,
+serves the first part. Warning and info are not told apart.
+
+**Alternative.** A priority rank as a column of the claim index. The due time would then be bounded within each
+rank only, so every claim would step over the rows of a higher rank that are not yet due, deferrals and retries
+included, before it reached the next.
+
+**What goes wrong without it.** A claim ordered by due time alone puts a critical notification behind everything
+queued before it in its shard: one tenant's backlog of info sends delays a password reset by the length of it.
+
+**What it costs.** Strict priority: while a shard has a full batch of due critical rows, nothing else in it is
+claimed. Critical is meant to be rare. A second small index and a second probe on each claim. A critical row
+still waits until the dispatcher's pass reaches its shard.
+
+Measured (PostgreSQL 16 in Docker, `fsync` on, four alternating rounds of the two builds on one laptop;
+`make bench` shapes, medians): the differences were within the spread between rounds. Claim p50 moved by
+−0.4 to +0.1 ms, WAL per delivery and the share of HOT updates did not move, and neither did throughput beyond
+±5%. With one row in 97 critical, claim p50 against a 200,000-row backlog was 2.3 ms, against 2.3 ms before.
+
+Held by `TestClaimTakesCriticalWorkBeforeAnOlderBacklog` and `TestClaimSkipsACriticalRowAnotherClaimerHolds`;
+`make verify-schema` TEST 12 holds that no index covers a column a claim writes.
 
 ## Open decisions
 

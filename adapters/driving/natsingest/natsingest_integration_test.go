@@ -158,8 +158,12 @@ func TestOverARealJetStreamAMessageDeliveredTwiceNotifiesOnceAndPoisonDoesNotBlo
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "NOTIFY", Subjects: []string{"notify.ingest.>"}, Replicas: 1}); err != nil {
+	stream, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "NOTIFY", Subjects: []string{"notify.ingest.>"}, Replicas: 1})
+	if err != nil {
 		t.Fatalf("create the stream: %v", err)
+	}
+	if _, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "NOTIFY_DLQ", Subjects: []string{natsingest.DLQPrefix + ".>"}, Replicas: 1}); err != nil {
+		t.Fatalf("create the dead-letter stream: %v", err)
 	}
 	consumer, err := js.CreateOrUpdateConsumer(ctx, "NOTIFY", jetstream.ConsumerConfig{
 		Durable: "notify-" + string(ingestRealm), FilterSubject: natsingest.SubjectPrefix + "." + string(ingestRealm) + ".*",
@@ -168,7 +172,8 @@ func TestOverARealJetStreamAMessageDeliveredTwiceNotifiesOnceAndPoisonDoesNotBlo
 	if err != nil {
 		t.Fatal(err)
 	}
-	dlq, err := js.CreateOrUpdateConsumer(ctx, "NOTIFY", jetstream.ConsumerConfig{FilterSubject: natsingest.DLQPrefix + ".*", AckPolicy: jetstream.AckNonePolicy})
+	// Durable, so that the server does not delete it while the test waits for the message to be parked.
+	dlq, err := js.CreateOrUpdateConsumer(ctx, "NOTIFY_DLQ", jetstream.ConsumerConfig{Durable: "operators", AckPolicy: jetstream.AckNonePolicy})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,6 +249,14 @@ func TestOverARealJetStreamAMessageDeliveredTwiceNotifiesOnceAndPoisonDoesNotBlo
 	}
 	if told != 1 {
 		t.Fatalf("%d messages on the DLQ subject, want 1", told)
+	}
+	// The copy of the poison is not in the stream the ingest reads, where a consumer could take it.
+	info, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.State.Msgs != 3 {
+		t.Errorf("the ingest stream holds %d messages, want the 3 published: the dead-letter copy has a stream of its own", info.State.Msgs)
 	}
 	stop()
 	<-secondDone

@@ -20,7 +20,10 @@ const outboxColumns = `
 	topic, priority, channel, address_key, address, fallback, shard,
 	attempts, deferrals, deliver_before, quiet_hours_override, lease_token::text`
 
-// claimSQL leases up to $2 due rows in shard $1 for $3 microseconds (D19).
+// claimSQL leases up to $2 due rows in shard $1 for $3 microseconds (D19): the
+// critical ones first, oldest first, and then the rest, oldest first (D69). The
+// second part leaves the critical priority out because a row this transaction has
+// already locked is not skipped, and it takes only what the first left of $2.
 //
 // FOR UPDATE SKIP LOCKED makes it safe under any number of concurrent claimers:
 // two workers on one shard, a rolling deploy, a shard-count change. The lease is
@@ -36,15 +39,30 @@ const outboxColumns = `
 // skipped on the heap check. There are only as many as workers hold, spread over
 // the shards (D19).
 const claimSQL = `
-WITH due AS (
+WITH urgent AS (
     SELECT id AS due_id
       FROM notification_outbox
      WHERE shard = $1
+       AND priority = 'critical'
        AND next_attempt_at <= now()
        AND (lease_expires_at IS NULL OR lease_expires_at <= now())
      ORDER BY next_attempt_at
      LIMIT $2
        FOR UPDATE SKIP LOCKED
+), others AS (
+    SELECT id AS due_id
+      FROM notification_outbox
+     WHERE shard = $1
+       AND priority <> 'critical'
+       AND next_attempt_at <= now()
+       AND (lease_expires_at IS NULL OR lease_expires_at <= now())
+     ORDER BY next_attempt_at
+     LIMIT $2 - (SELECT count(*) FROM urgent)
+       FOR UPDATE SKIP LOCKED
+), due AS (
+    SELECT due_id FROM urgent
+    UNION ALL
+    SELECT due_id FROM others
 )
 UPDATE notification_outbox
    SET attempts         = attempts + 1,

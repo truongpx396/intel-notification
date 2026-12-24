@@ -15,7 +15,6 @@ import (
 	"github.com/truongpx396/intel-notification/adapters/driven/channel/email"
 	"github.com/truongpx396/intel-notification/domain"
 	"github.com/truongpx396/intel-notification/internal/notifytest"
-	"github.com/truongpx396/intel-notification/ports"
 )
 
 var user = domain.Identity{
@@ -106,13 +105,6 @@ func (l *fakeLinks) For(_ context.Context, d domain.Delivery) (string, error) {
 }
 
 // topics registers one optional and one essential topic.
-func topics() *notifytest.Topics {
-	t := notifytest.NewTopics()
-	t.Register("aisat", optional, domain.TopicDef{DefaultChannels: []domain.ChannelKind{"email"}, DefaultPriority: domain.PriorityInfo})
-	t.Register("aisat", essential, domain.TopicDef{DefaultChannels: []domain.ChannelKind{"email"}, DefaultPriority: domain.PriorityInfo, Essential: true})
-	return t
-}
-
 func delivery(topic domain.Topic, subject, body string) domain.Delivery {
 	return domain.Delivery{
 		ID:             "d1",
@@ -120,6 +112,7 @@ func delivery(topic domain.Topic, subject, body string) domain.Delivery {
 		Identity:       user,
 		NotificationID: "n1",
 		Topic:          topic,
+		Essential:      topic == essential, // the dispatcher says, having read the topic
 		Notification:   domain.Notification{IdemKey: "invoice:42:overdue"},
 		Channel:        email.Kind,
 		Address:        domain.Address{Channel: email.Kind, Value: "ada@example.com"},
@@ -163,7 +156,7 @@ func golden(t *testing.T, name string) string {
 func newChannel(t *testing.T, mailer email.Mailer, opts ...email.Option) (*email.Channel, *fakeLinks) {
 	t.Helper()
 	links := &fakeLinks{}
-	return email.New(mailer, topics(), links, opts...), links
+	return email.New(mailer, links, opts...), links
 }
 
 // The message a provider is handed, held to files: a non-essential topic carries
@@ -387,23 +380,11 @@ func TestEmailRefusesAnAddressItCannotMail(t *testing.T) {
 	}
 }
 
-// A topic registry or a link signer that cannot answer is a fault in our own
-// infrastructure. The message waits for it: sending without the headers would be
-// the compliance failure, and sending to a guess would be worse.
+// A link signer that cannot answer is a fault in our own infrastructure. The message
+// waits for it: sending without the headers would be the compliance failure, and
+// sending to a guess would be worse.
 func TestEmailRetriesWhenItCannotLearnWhetherToAddAnUnsubscribeLink(t *testing.T) {
 	t.Parallel()
-	t.Run("the topic lookup fails", func(t *testing.T) {
-		t.Parallel()
-		mailer := &fakeMailer{}
-		ch := email.New(mailer, failingTopics{}, &fakeLinks{})
-		r, err := ch.Deliver(t.Context(), delivery(optional, "S", "B"))
-		if err != nil || r.Outcome != domain.Retry || !strings.Contains(r.Detail, "topic store down") {
-			t.Fatalf("Deliver = %+v, %v, want Retry whose detail is the registry's own error", r, err)
-		}
-		if len(mailer.mails()) != 0 {
-			t.Fatal("a message went out although the channel could not tell whether it needed an unsubscribe link")
-		}
-	})
 	t.Run("the link cannot be made", func(t *testing.T) {
 		t.Parallel()
 		mailer := &fakeMailer{}
@@ -432,7 +413,7 @@ func TestEmailNeverSendsALinkThatIsNotOneURI(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			mailer := &fakeMailer{}
-			ch := email.New(mailer, topics(), constLink(link))
+			ch := email.New(mailer, constLink(link))
 			r, err := ch.Deliver(t.Context(), delivery(optional, "S", "B"))
 			if err != nil || r.Outcome != domain.Retry || r.Detail == "" {
 				t.Fatalf("Deliver = %+v, %v, want Retry with a detail", r, err)
@@ -447,16 +428,6 @@ func TestEmailNeverSendsALinkThatIsNotOneURI(t *testing.T) {
 type constLink string
 
 func (l constLink) For(context.Context, domain.Delivery) (string, error) { return string(l), nil }
-
-type failingTopics struct{}
-
-func (failingTopics) Lookup(context.Context, domain.Realm, domain.Topic) (domain.TopicDef, bool, error) {
-	return domain.TopicDef{}, false, errors.New("topic store down")
-}
-
-func (failingTopics) List(context.Context, domain.Realm) ([]domain.Topic, error) {
-	return nil, errors.New("topic store down")
-}
 
 // The footer is copy, and copy is the template's (NR-019): the default is English
 // and plain, and a host that wants its own words passes them.
@@ -496,7 +467,8 @@ func TestEmailDeclaresWhatItIsAndTakesItsDedupFromTheProvider(t *testing.T) {
 			if ch.Kind() != "email" {
 				t.Fatalf("Kind = %q, want email", ch.Kind())
 			}
-			want := domain.ChannelCapabilities{NeedsSubject: true, NeedsAddress: true, Dedup: tc.wantLevel, DedupWindow: tc.wantWin}
+			// R-01: the body is HTML, so what the data carries is escaped before it gets here.
+			want := domain.ChannelCapabilities{NeedsSubject: true, NeedsAddress: true, BodyFormat: domain.FormatHTML, Dedup: tc.wantLevel, DedupWindow: tc.wantWin}
 			if got := ch.Capabilities(); got != want {
 				t.Fatalf("Capabilities = %+v, want %+v", got, want)
 			}
@@ -534,9 +506,9 @@ func TestNewNamesWhatIsMissing(t *testing.T) {
 		call   func()
 		wanted []string
 	}{
-		{"nothing", func() { email.New(nil, nil, nil) }, []string{"Mailer", "TopicRegistry", "UnsubscribeLinks"}},
-		{"only a mailer", func() { email.New(&fakeMailer{}, nil, nil) }, []string{"TopicRegistry", "UnsubscribeLinks"}},
-		{"no mailer", func() { email.New(nil, topics(), &fakeLinks{}) }, []string{"Mailer"}},
+		{"nothing", func() { email.New(nil, nil) }, []string{"Mailer", "UnsubscribeLinks"}},
+		{"only a mailer", func() { email.New(&fakeMailer{}, nil) }, []string{"UnsubscribeLinks"}},
+		{"no mailer", func() { email.New(nil, &fakeLinks{}) }, []string{"Mailer"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -581,5 +553,3 @@ func TestEmailRunsTheChannelContract(t *testing.T) {
 		})
 	}
 }
-
-var _ ports.TopicRegistry = failingTopics{}

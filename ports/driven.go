@@ -167,6 +167,12 @@ type Maintenance interface {
 	// vacuum, the WAL written and the checkpoints taken. It judges none of it
 	// (domain.AssessDatabase does), and a condition it cannot read is a fault to return.
 	DatabaseConditions(ctx context.Context) (domain.DatabaseConditions, error)
+
+	// QueueDepth is the deliveries waiting in the queue, per shard, for the gauge a
+	// backlog is watched by (domain.MetricQueueDepth). A shard with none is absent. It is
+	// a read of its own, so that a role that cannot read the queue still gets its
+	// database's conditions.
+	QueueDepth(ctx context.Context) (map[domain.Shard]int64, error)
 }
 
 // Store is the persist and read path: what Notify writes and what a claim
@@ -253,9 +259,17 @@ type InboxStore interface {
 type PreferenceStore interface {
 	Resolve(ctx context.Context, id domain.Identity, topic domain.Topic, def domain.TopicDef) ([]domain.ResolvedPreference, error)
 	Schedule(ctx context.Context, id domain.Identity) (domain.DeliverySchedule, error)
+	// ResolveMany is Resolve for each of ids, in the order given, read together: a
+	// page of a broadcast does not cost a round trip for every recipient.
+	ResolveMany(ctx context.Context, ids []domain.Identity, topic domain.Topic, def domain.TopicDef) ([][]domain.ResolvedPreference, error)
+	// ScheduleMany is Schedule for each of ids, in the order given, read together.
+	ScheduleMany(ctx context.Context, ids []domain.Identity) ([]domain.DeliverySchedule, error)
 	Set(ctx context.Context, id domain.Identity, p []domain.Preference) error
 	SetSchedule(ctx context.Context, id domain.Identity, s domain.DeliverySchedule) error
 	SetTenant(ctx context.Context, realm domain.Realm, p domain.TenantPreference) error
+	// SetTenants is SetTenant for many rows, all of them or none. A later row for the same tenant, topic and
+	// channel replaces an earlier one.
+	SetTenants(ctx context.Context, realm domain.Realm, ps []domain.TenantPreference) error
 }
 
 // TopicRegistry holds topic defaults: in code in library mode, in
@@ -343,6 +357,11 @@ type QuotaCounter interface {
 	Peek(ctx context.Context, k domain.QuotaKey) (exhausted bool, resetAt time.Time, err error)
 	// Take consumes one unit of the budget if any is left.
 	Take(ctx context.Context, k domain.QuotaKey) (allowed bool, resetAt time.Time, err error)
+	// Refund gives back one unit an allowed Take counted, for an attempt that sent
+	// nothing (D63). resetAt is what that Take returned: it names the window the unit
+	// came from, so a window that has since ended is not credited. A zero resetAt is a
+	// Take that counted nothing, and Refund does nothing.
+	Refund(ctx context.Context, k domain.QuotaKey, resetAt time.Time) error
 }
 
 // QuotaPolicies reads what a (realm, tenant, channel) budget says to do when it
@@ -369,9 +388,11 @@ type QuotaLimits interface {
 // every Notify takes the durable path and stays correct. Its keys are the
 // durable guard's key space, hashed, and it can only ever miss.
 type PreCheck interface {
-	Seen(ctx context.Context, key string) (notificationID string, ok bool, err error)
-	// Remember is called after commit only, and never for NotifyTx.
-	Remember(ctx context.Context, key, notificationID string, ttl time.Duration) error
+	// Seen returns the entry Remember stored under key, if it still holds one.
+	Seen(ctx context.Context, key string) (entry string, ok bool, err error)
+	// Remember is called after commit only, and never for NotifyTx. The entry is the
+	// engine's own (domain.PreCheckEntry): what stores it keeps it as it is.
+	Remember(ctx context.Context, key, entry string, ttl time.Duration) error
 	// Forget removes the entries under keys, so a key whose guard row has been erased
 	// no longer answers "replay" for a notification that is gone (D51). A key it does
 	// not hold is not an error, and neither is an empty list. Like Seen and Remember it
@@ -429,7 +450,8 @@ type SecretResolver interface {
 
 // PoisonSink records a message the bus ingest gave up on, as a dead letter with source "bus" and reason
 // "poison" (NR-035). It is idempotent on the message's key: a message redelivered while it was being parked
-// is recorded once.
+// is recorded once. A message that names a tenant and recipient is recorded under them, with its body, so
+// that an erasure finds it; one that does not name both keeps only its body's hash and size (D35).
 type PoisonSink interface {
 	RecordPoison(ctx context.Context, m domain.PoisonMessage) error
 }
@@ -484,6 +506,12 @@ type Clock interface {
 	Now() time.Time
 }
 
+// SystemClock is the wall clock: the Clock of everything that was given none.
+type SystemClock struct{}
+
+// Now implements Clock.
+func (SystemClock) Now() time.Time { return time.Now() }
+
 // IDSource issues identifiers: UUIDv7 by default, so they sort by creation time.
 type IDSource interface {
 	New() string
@@ -509,6 +537,15 @@ type GaugeMetrics interface {
 	Gauge(name string, value float64, labels map[string]string)
 }
 
+// TimedMetrics is the optional part of Metrics that holds durations, for a histogram
+// (domain.MetricClaimDuration, the surfaces' latencies). A Metrics that does not
+// implement it observes nothing.
+type TimedMetrics interface {
+	Metrics
+	// Observe records that what name measures took d, for the given labels.
+	Observe(name string, d time.Duration, labels map[string]string)
+}
+
 // StepHook is called as the dispatcher reaches each of its nine steps, before the
 // step does its work (domain.DispatchStep). It exists so a test can stand in for a
 // worker that is held at a step, or that dies there: an implementation may block,
@@ -527,7 +564,8 @@ type Waker interface {
 
 // WakeSource is the optional LISTEN end of D22: it signals when another session
 // committed work. It is a latency optimisation over polling and never the
-// guarantee, so it may fail, and a dispatcher that loses it polls alone.
+// guarantee, so it may fail, and a dispatcher that loses it polls alone until it
+// can listen again.
 type WakeSource interface {
 	// Listen returns a channel that receives a value after work was committed
 	// somewhere. Signals coalesce: one value may stand for many commits. The channel

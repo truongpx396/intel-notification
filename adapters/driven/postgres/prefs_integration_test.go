@@ -168,3 +168,22 @@ func TestScheduleKeepsTheClockTimesItWasGiven(t *testing.T) {
 		t.Fatalf("a refused SetSchedule changed the schedule to %+v", got)
 	}
 }
+
+// R-20: a row the database refuses, past what the engine checks, takes the whole set with it.
+func TestTenantDefaultsTheDatabaseRefusesLeaveNoneStored(t *testing.T) {
+	t.Parallel()
+	db := pgtest.New(t)
+	p := postgres.NewPreferences(db.Owner)
+	tenant := domain.Tenant{Kind: "workspace", ID: "w1"}
+	err := p.SetTenants(t.Context(), "aisat", []domain.TenantPreference{
+		{Tenant: tenant, Topic: "invite", Channel: "email", Enabled: true},
+		{Tenant: tenant, Topic: "bad\x00topic", Channel: "email"},
+	})
+	if err == nil {
+		t.Fatal("a row the database cannot hold was accepted")
+	}
+	var n int
+	if err := db.Admin.QueryRow(t.Context(), `SELECT count(*) FROM notification_tenant_preferences`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("%d rows stored of a set that was refused, %v, want none", n, err)
+	}
+}

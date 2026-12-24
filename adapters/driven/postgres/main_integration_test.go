@@ -127,7 +127,8 @@ type row struct {
 	shard        domain.Shard
 	channel      string
 	fallback     []string
-	dueIn        time.Duration // negative ⇒ already overdue
+	dueIn        time.Duration   // negative ⇒ already overdue
+	priority     domain.Priority // "" means info
 }
 
 // enqueue writes a queue row and returns its id.
@@ -136,15 +137,18 @@ func (e *env) enqueue(r row) string {
 	if r.fallback == nil {
 		r.fallback = []string{}
 	}
+	if r.priority == "" {
+		r.priority = domain.PriorityInfo
+	}
 	var oid string
 	err := e.db.Admin.QueryRow(e.t.Context(), `
 INSERT INTO notification_outbox (notification_id, notification_created_at, realm, tenant_kind,
                                  tenant_id, recipient_kind, recipient_id, topic, channel,
-                                 shard, fallback, next_attempt_at)
+                                 shard, fallback, next_attempt_at, priority)
 VALUES ($6::uuid, $7, $1, $2, $3, $4, $5, 'ingestion_complete', $8, $9, $10,
-        now() + $11::bigint * interval '1 microsecond')
+        now() + $11::bigint * interval '1 microsecond', $12)
 RETURNING id::text`, append(identityArgs(r.id), r.notification, fixtureDay, r.channel,
-		int16(r.shard), r.fallback, micros(r.dueIn))...).Scan(&oid)
+		int16(r.shard), r.fallback, micros(r.dueIn), string(r.priority))...).Scan(&oid)
 	if err != nil {
 		e.t.Fatalf("fixture queue row: %v", err)
 	}

@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -37,9 +38,12 @@ type Consumer interface {
 // SubjectPrefix is the subject every ingest message is published under: notify.ingest.<realm>.<tenant_token>.
 const SubjectPrefix = "notify.ingest"
 
-// DLQPrefix is the subject poison is told on: notify.ingest.dlq.<realm>. Its realm token is "dlq", which is
-// why no realm of that name is served by an ingest.
-const DLQPrefix = SubjectPrefix + ".dlq"
+// DLQPrefix is the subject poison is told on: notify.dlq.<realm>. It is not under SubjectPrefix, so the copy
+// of a poison message is never in the stream the ingest reads, where a consumer could take it.
+const DLQPrefix = "notify.dlq"
+
+// DefaultWorkers is how many messages are handled at once when WithWorkers says nothing.
+const DefaultWorkers = 8
 
 const (
 	defaultMaxDeliver = 10
@@ -54,6 +58,7 @@ type Ingest struct {
 	pub        Publisher
 	maxDeliver int
 	retryDelay time.Duration
+	workers    int
 	onError    func(error)
 }
 
@@ -67,23 +72,29 @@ func WithMaxDeliver(n int) Option { return func(i *Ingest) { i.maxDeliver = n } 
 // WithRetryDelay sets how long a failure waits before the bus redelivers the message. The default is 5s.
 func WithRetryDelay(d time.Duration) Option { return func(i *Ingest) { i.retryDelay = d } }
 
+// WithWorkers sets how many messages are handled at once, at least one. The default is DefaultWorkers. A
+// message is one Notify, idempotent on its own key, so the order they are handled in is not a promise.
+func WithWorkers(n int) Option { return func(i *Ingest) { i.workers = n } }
+
 // WithErrorHandler is given every fault of the ingest's own, for an operator's log.
 func WithErrorHandler(h func(error)) Option { return func(i *Ingest) { i.onError = h } }
 
 // New returns an Ingest that calls the Notifier of each realm, parks poison messages in sink and tells pub.
 func New(notifiers map[domain.Realm]ports.Notifier, sink ports.PoisonSink, pub Publisher, opts ...Option) *Ingest {
-	i := &Ingest{notifiers: notifiers, sink: sink, pub: pub, maxDeliver: defaultMaxDeliver, retryDelay: defaultRetryDelay, onError: func(error) {}}
+	i := &Ingest{notifiers: notifiers, sink: sink, pub: pub, maxDeliver: defaultMaxDeliver, retryDelay: defaultRetryDelay,
+		workers: DefaultWorkers, onError: func(error) {}}
 	for _, opt := range opts {
 		opt(i)
 	}
+	i.workers = max(i.workers, 1)
 	return i
 }
 
 // parseSubject is the realm and tenant token of notify.ingest.<realm>.<tenant_token>. A subject of any other
-// shape names no realm. "dlq" is reserved for the subjects poison is told on.
+// shape names no realm.
 func parseSubject(subject string) (realm domain.Realm, tenantToken string, ok bool) {
 	parts := strings.Split(subject, ".")
-	if len(parts) != 4 || parts[0]+"."+parts[1] != SubjectPrefix || parts[2] == "dlq" || parts[3] == "" {
+	if len(parts) != 4 || parts[0]+"."+parts[1] != SubjectPrefix || parts[3] == "" {
 		return "", "", false
 	}
 	if domain.Realm(parts[2]).Validate() != nil {
@@ -122,6 +133,19 @@ type refusal struct{ reason string }
 func (r refusal) Error() string { return r.reason }
 
 func refuse(format string, args ...any) error { return refusal{fmt.Sprintf(format, args...)} }
+
+// named reads who a body is about, however else it is wrong, so that a dead letter can be found by the
+// erasure of that person (D35). It answers only when the body names a tenant and a recipient in full.
+func named(data []byte) (domain.Tenant, domain.Recipient) {
+	var p payload
+	// A field of the wrong type is reported after the rest has been read, and what cannot be read at
+	// all fills nothing, so the error adds nothing to what p holds.
+	_ = json.Unmarshal(data, &p)
+	if p.Tenant.Kind == "" || p.Tenant.ID == "" || p.Recipient.Kind == "" || p.Recipient.ID == "" {
+		return domain.Tenant{}, domain.Recipient{}
+	}
+	return domain.Tenant{Kind: p.Tenant.Kind, ID: p.Tenant.ID}, domain.Recipient{Kind: p.Recipient.Kind, ID: p.Recipient.ID}
+}
 
 // decode turns a body into a notification, or says why it never could be one. The tenant token of the subject
 // is checked against the payload's tenant: the token only routes, and a publisher whose credentials are bound
@@ -238,6 +262,7 @@ type dlqMessage struct {
 // message is parked when they are back.
 func (i *Ingest) park(ctx context.Context, msg jetstream.Msg, m domain.PoisonMessage, reason string) {
 	m.Reason = reason
+	m.Tenant, m.Recipient = named(m.Body)
 	ctx = context.WithoutCancel(ctx)
 	if err := i.sink.RecordPoison(ctx, m); err != nil {
 		i.onError(fmt.Errorf("natsingest: could not record the poison message %s (%s): %w", m.Key, reason, err))
@@ -254,21 +279,42 @@ func (i *Ingest) park(ctx context.Context, msg jetstream.Msg, m domain.PoisonMes
 	_ = msg.Term()
 }
 
-// Run consumes until ctx ends. It returns an error only when the consumption itself ended without ctx
+// Run consumes until ctx ends, handling up to its workers' number of messages at once, and returns once
+// those in flight have been settled. It returns an error only when the consumption itself ended without ctx
 // ending: a connection that cannot be kept.
 func (i *Ingest) Run(ctx context.Context, c Consumer) error {
-	cc, err := c.Consume(func(msg jetstream.Msg) { i.Handle(ctx, msg) })
+	var (
+		free     = make(chan struct{}, i.workers)
+		handling sync.WaitGroup
+	)
+	cc, err := c.Consume(func(msg jetstream.Msg) {
+		// The client calls this from one goroutine, so waiting here for a worker is what keeps it from
+		// taking more than they can hold.
+		select {
+		case free <- struct{}{}:
+		case <-ctx.Done():
+			return // nothing is settled, so the message is redelivered
+		}
+		handling.Go(func() {
+			defer func() { <-free }()
+			i.Handle(ctx, msg)
+		})
+		// The client holds at most this many beside those being handled, so none waits long in its buffer
+		// while its acknowledgement wait runs.
+	}, jetstream.PullMaxMessages(2*i.workers))
 	if err != nil {
 		return fmt.Errorf("natsingest: start consuming: %w", err)
 	}
+	var ended error
 	select {
 	case <-ctx.Done():
 		cc.Stop()
-		return nil
 	case <-cc.Closed():
-		if ctx.Err() != nil {
-			return nil
+		if ctx.Err() == nil {
+			ended = errors.New("natsingest: the consumption ended")
 		}
-		return errors.New("natsingest: the consumption ended")
 	}
+	<-cc.Closed() // the handler is not called after this
+	handling.Wait()
+	return ended
 }

@@ -70,6 +70,32 @@ func (p *Preferences) Resolve(_ context.Context, id domain.Identity, topic domai
 	return domain.ResolvePreferences(topic, def, recipient, tenant), nil
 }
 
+// ResolveMany implements ports.PreferenceStore.
+func (p *Preferences) ResolveMany(ctx context.Context, ids []domain.Identity, topic domain.Topic, def domain.TopicDef) ([][]domain.ResolvedPreference, error) {
+	out := make([][]domain.ResolvedPreference, len(ids))
+	for i, id := range ids {
+		resolved, err := p.Resolve(ctx, id, topic, def)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = resolved
+	}
+	return out, nil
+}
+
+// ScheduleMany implements ports.PreferenceStore.
+func (p *Preferences) ScheduleMany(ctx context.Context, ids []domain.Identity) ([]domain.DeliverySchedule, error) {
+	out := make([]domain.DeliverySchedule, len(ids))
+	for i, id := range ids {
+		s, err := p.Schedule(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = s
+	}
+	return out, nil
+}
+
 // Set upserts the recipient's choices, all or none. A pair not named is left as it
 // was, and a pair named twice takes the later.
 func (p *Preferences) Set(_ context.Context, id domain.Identity, prefs []domain.Preference) error {
@@ -100,6 +126,24 @@ func (p *Preferences) SetTenant(_ context.Context, realm domain.Realm, tp domain
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.tenant[tenantPrefKey{realm, tp.Tenant, tp.Topic, tp.Channel}] = domain.TenantChoice{Enabled: tp.Enabled, Locked: tp.Locked}
+	return nil
+}
+
+// SetTenants implements ports.PreferenceStore.
+func (p *Preferences) SetTenants(_ context.Context, realm domain.Realm, ps []domain.TenantPreference) error {
+	if realm == "" {
+		return errors.New("notifytest: set tenants: realm is required")
+	}
+	for i, tp := range ps {
+		if err := tp.Validate(); err != nil {
+			return fmt.Errorf("notifytest: set tenants: row %d: %w", i, err)
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, tp := range ps {
+		p.tenant[tenantPrefKey{realm, tp.Tenant, tp.Topic, tp.Channel}] = domain.TenantChoice{Enabled: tp.Enabled, Locked: tp.Locked}
+	}
 	return nil
 }
 

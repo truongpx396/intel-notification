@@ -47,6 +47,8 @@ type settings struct {
 	notify        bool
 	retireLock    time.Duration
 	defaultLocale string
+	templateTTL   time.Duration
+	owner         *pgxpool.Pool // nil: the store's own pool makes and drops partitions
 }
 
 // Option configures a store of this package.
@@ -82,6 +84,23 @@ func WithDefaultLocale(locale string) Option {
 	return func(s *settings) { s.defaultLocale = locale }
 }
 
+// WithOwnerPool sets the pool whose role owns the schema, which partitions are created and dropped on
+// (EnsurePartitions, RetirePartitions): the two things here that only an owner may do. With it, the store's
+// own pool can be a role that reads and writes and cannot switch row-level security off (D65). The role must
+// be the one the schema was migrated as, so that its default privileges reach the partitions it makes. Without
+// it, the store's pool does everything, and needs to own the tables.
+func WithOwnerPool(pool *pgxpool.Pool) Option {
+	return func(s *settings) { s.owner = pool }
+}
+
+// WithTemplateTTL makes the renderer keep which template version answers a request for d, and ask the
+// database nothing within it (D66). An activation through the same Templates is seen by the next render; one
+// made through another, or by another process, once d passes. The default, zero, asks at every render.
+// Parsed templates are kept either way.
+func WithTemplateTTL(d time.Duration) Option {
+	return func(s *settings) { s.templateTTL = d }
+}
+
 // defaultRetireLockTimeout is how long RetirePartitions waits for the lock a drop needs.
 const defaultRetireLockTimeout = 5 * time.Second
 
@@ -94,7 +113,7 @@ func WithRetireLockTimeout(d time.Duration) Option {
 }
 
 func newSettings(opts []Option) settings {
-	s := settings{clock: systemClock{}, retireLock: defaultRetireLockTimeout, defaultLocale: "en"}
+	s := settings{clock: ports.SystemClock{}, retireLock: defaultRetireLockTimeout, defaultLocale: "en"}
 	for _, opt := range opts {
 		opt(&s)
 	}
@@ -104,15 +123,18 @@ func newSettings(opts []Option) settings {
 	return s
 }
 
+// ddl is the pool partitions are created and dropped on.
+func (s *Store) ddl() *pgxpool.Pool {
+	if s.owner != nil {
+		return s.owner
+	}
+	return s.pool
+}
+
 // New returns a Store over pool.
 func New(pool *pgxpool.Pool, opts ...Option) *Store {
 	return &Store{pool: pool, settings: newSettings(opts)}
 }
-
-// systemClock is the default ports.Clock.
-type systemClock struct{}
-
-func (systemClock) Now() time.Time { return time.Now() }
 
 // querier is what both a pool and a transaction offer, so a helper can run in
 // either.
@@ -152,6 +174,23 @@ func readScoped(ctx context.Context, pool *pgxpool.Pool, id domain.Identity, fn 
 				return err
 			}
 			return fn(tx)
+		})
+}
+
+// queueScope adds setting id's scope to a batch. It holds for the statements queued after it,
+// up to the next scope, in the one transaction the batch runs in.
+func queueScope(b *pgx.Batch, id domain.Identity) {
+	b.Queue(setScopeSQL, string(id.Realm), id.Tenant.Kind, id.Tenant.ID, id.Recipient.Kind, id.Recipient.ID)
+}
+
+// readBatch runs the statements queue adds as one read-only, repeatable-read transaction sent in
+// one round trip. Each statement's answer is taken by the function queued with it.
+func readBatch(ctx context.Context, pool *pgxpool.Pool, queue func(*pgx.Batch)) error {
+	return pgx.BeginTxFunc(ctx, pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},
+		func(tx pgx.Tx) error {
+			b := &pgx.Batch{}
+			queue(b)
+			return tx.SendBatch(ctx, b).Close()
 		})
 }
 

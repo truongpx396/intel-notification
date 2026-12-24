@@ -227,6 +227,14 @@ browser project). Each run mints a new key under one key id, and the compose sta
 seconds (`NOTIFY_JWKS_MIN_REFETCH`); requests that arrive together after that are all followed by the one fetch (D56). A
 stack started before the init scripts existed has a volume the schema was built into as a superuser: `down -v` first.
 
+## Fuzzing
+
+The parsers that read what a stranger wrote (tokens and key sets, unsubscribe tokens, templates, inbox
+cursors, webhook signatures, bus payloads) each have a `Fuzz` target that asserts a property, not only that
+nothing panics. `make test` runs them over their seeds; `make fuzz` searches beyond the seeds, and CI does
+so for 20 s a target. A failing input lands in the package's `testdata/fuzz/`: commit it with the fix, and
+it is a seed from then on.
+
 ## Benchmarks
 
 `make bench` measures what one PostgreSQL primary sustains. It answers "where is the ceiling and what is
@@ -236,7 +244,7 @@ is not a gate and is not in `make ci`.
 | Benchmark | Measures |
 |---|---|
 | `BenchmarkQueueCycle` | Drain a backlog: claim a batch, finish each delivery. Matrix of 1, 4 and 16 workers by batch 10 and 100, with and without the address-binding step that email, SMS and push add (in-app has none). The provider call is free, so this is the database's ceiling, not a provider's |
-| `BenchmarkClaimLatencyWithBacklog` | One `Claim` against a large backlog of due rows — the plan's "claim p95 < 20 ms with 1 M pending rows" (`BENCH_BACKLOG=1000000`) |
+| `BenchmarkClaimLatencyWithBacklog` | One `Claim` against a large backlog of due rows — the plan's "claim p95 < 20 ms with 1 M pending rows" (`BENCH_BACKLOG=1000000`); `BENCH_CRITICAL_EVERY=97` makes every 97th row critical ([D69](../specs/001-notification-core/design-decisions.md#d69)) |
 | `BenchmarkAcceptProxy` | The write footprint of accepting a notification: inbox row, idempotency guard, two queue rows, in one statement under the recipient's scope |
 
 Each run reports throughput, p50/p95/p99 latency, **WAL bytes per delivery** and, for the queue, the
@@ -304,6 +312,6 @@ GoLand's gopls mode), add the tag:
 
 ## Versions
 
-Go 1.26 (`go.mod`, toolchain `go1.26.8`), PostgreSQL 16 (`postgres:16-alpine`), Redis 7 (`redis:7-alpine`),
+Go 1.26 (`go.mod`, toolchain `go1.26.12`), PostgreSQL 16 (`postgres:16-alpine`), Redis 7 (`redis:7-alpine`),
 Testcontainers-go v0.44, pgx v5.11, go-redis v9.23, golangci-lint v2.14, go-arch-lint v1.19, Playwright 1.63 on Node 24, TypeScript 7.
 Bump them together, and run `make ci` and `make e2e-list` after.

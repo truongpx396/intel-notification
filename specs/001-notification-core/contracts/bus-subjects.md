@@ -30,10 +30,19 @@ The token only routes; the payload carries the full identity.
 | Subject | Publisher | Consumer | Payload and semantics |
 |---|---|---|---|
 | `notify.ingest.<realm>.<tenant_token>` | A trusted producer | `natsingest`, durable queue group | `{tenant:{kind,id}, recipient:{kind,id}, topic, priority, data, title, body, payload, idem_key, occurred_at, deliver_after, deliver_before, attributes}`. The adapter calls `Notify` and acknowledges only after it returns — after commit. A replay is acknowledged like a success |
-| `notify.ingest.dlq.<realm>` | `natsingest` | Operators | A message that failed validation, or exceeded `MaxDeliver`. Also written to `dead_letters` with `source='bus'`, `reason='poison'` |
+| `notify.dlq.<realm>` | `natsingest` | Operators | A message that failed validation, or exceeded `MaxDeliver`. Also written to `dead_letters` with `source='bus'`, `reason='poison'` |
+
+The two roots have a stream each, `NOTIFY_INGEST` over `notify.ingest.>` and `NOTIFY_DLQ` over `notify.dlq.>`, so the
+copy of a poison message is never in the stream the ingest reads and no consumer of a realm can be handed one. A realm
+of any name, `dlq` included, has subjects of its own.
 
 ## Rules
 
+- **A poison message is erasable or is not kept.** Its dead letter is recorded under the tenant and
+  recipient the body names, when it names both, and keeps the body; `Admin.Erase` removes it with the rest
+  ([D35](../design-decisions.md#d35)). One that does not name both keeps only the body's SHA-256 and size. The
+  copy on the dead-letter subject is the bus's, outside erasure: it lasts as long as `NOTIFY_DLQ`'s
+  `MaxAge` (the service creates both streams with seven days).
 - **The realm comes from the stream, not the payload.** Each realm's subjects are bound to that realm's
   credentials; the adapter takes the realm from the subject it is configured for and ignores any in the
   body (NR-009).
@@ -44,7 +53,8 @@ The token only routes; the payload carries the full identity.
   created a delivery-redirection vulnerability.
 - **`idem_key` is required.** A message without one is dead-lettered as `poison`, never delivered
   unguarded.
-- **At-least-once.** Redelivery is normal operation; `Notify` is idempotent on the key.
+- **At-least-once, and unordered.** Redelivery is normal operation; `Notify` is idempotent on the key.
+  `natsingest` handles several messages at once, so the order they were published in is not kept.
 
 ## What moved off the bus, and why
 
@@ -53,7 +63,7 @@ The token only routes; the payload carries the full identity.
 | `notify.dispatch.<realm>.<shard>` nudges | In-memory wakeup after a local commit, adaptive polling otherwise, optional `LISTEN/NOTIFY` | A nudge carried no data; polling bounds latency without a broker ([D22](../design-decisions.md#d22)) |
 | `notify.broadcast.…` | A `notification_broadcasts` row | A durable record with a cursor resumes after a crash; a bus message restarts from page one ([D7](../design-decisions.md#d7)) |
 | `notify.retention.tick`, `notify.digest.tick`, `notify.quota.reset` | Workers take a `notify_job_leases` lease | Single-owner without a broker, and a record of when each job last ran |
-| `notify.dlq.<realm>` | `dead_letters`, written atomically by the terminal transition | A dead letter is a row, queryable and replayable, written in the same transaction as the outcome |
+| `notify.dlq.<realm>` as the failed-delivery queue | `dead_letters`, written atomically by the terminal transition | A dead letter is a row, queryable and replayable, written in the same transaction as the outcome. The subject name now tells operators of bus poison, above |
 
 ## Observable assertions
 
@@ -63,3 +73,4 @@ The token only routes; the payload carries the full identity.
 - A message whose body names a different realm is delivered in the subject's realm, or rejected — never
   delivered in the body's realm.
 - A message without `idem_key` reaches `dead_letters` as `poison`.
+- The dead-letter copy of a message is in `NOTIFY_DLQ` and not in `NOTIFY_INGEST`.

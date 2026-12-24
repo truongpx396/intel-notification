@@ -111,10 +111,6 @@ func WithAllowHTTP() Option { return func(c *Channel) { c.allowHTTP = true } }
 // service.
 func WithAllowPrivateNetworks() Option { return func(c *Channel) { c.allowPrivate = true } }
 
-type systemClock struct{}
-
-func (systemClock) Now() time.Time { return time.Now() }
-
 // New returns a webhook channel that signs every request with secret. The secret reaches
 // it by the host's wiring (a channel_providers row's secret_ref), never from this
 // package's configuration. An unsigned webhook cannot be told from a forged one, so a
@@ -123,7 +119,7 @@ func New(secret string, opts ...Option) (*Channel, error) {
 	if secret == "" {
 		return nil, errors.New("webhook: a signing secret is required: an unsigned webhook cannot be told from a forged one")
 	}
-	c := &Channel{kind: "webhook", secret: secret, timeout: defaultTimeout, clock: systemClock{}}
+	c := &Channel{kind: "webhook", secret: secret, timeout: defaultTimeout, clock: ports.SystemClock{}}
 	for _, opt := range opts {
 		opt(c)
 	}
@@ -136,6 +132,9 @@ func New(secret string, opts ...Option) (*Channel, error) {
 	c.client = c.newClient()
 	return c, nil
 }
+
+// connsPerHost is how many connections one endpoint may have, open or idle.
+const connsPerHost = 64
 
 // newClient builds the HTTP client. It takes no proxy from the environment, because a
 // proxy would be what the connection is made to and the destination check would judge
@@ -162,7 +161,10 @@ func (c *Channel) newClient() *http.Client {
 			DialContext:         dialer.DialContext,
 			ForceAttemptHTTP2:   true,
 			TLSHandshakeTimeout: c.timeout,
-			MaxIdleConnsPerHost: 4,
+			// A batch goes to few endpoints at once, so each keeps what a batch used for the next one,
+			// and is sent no more at once than that: the rest wait for a connection.
+			MaxIdleConnsPerHost: connsPerHost,
+			MaxConnsPerHost:     connsPerHost,
 			IdleConnTimeout:     90 * time.Second,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -420,4 +422,11 @@ func transportDetail(err error, host string) string {
 		err = urlErr.Err
 	}
 	return fmt.Sprintf("POST to %s failed: %v", host, err)
+}
+
+// Close lets go of the connections kept for later sends, for a channel that is being replaced. A send in
+// progress finishes on its own.
+func (c *Channel) Close() error {
+	c.client.CloseIdleConnections()
+	return nil
 }

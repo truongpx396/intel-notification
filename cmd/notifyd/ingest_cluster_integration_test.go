@@ -85,7 +85,11 @@ func startNATSCluster(ctx context.Context, t *testing.T) *natsCluster {
 	}
 	deadline := time.Now().Add(60 * time.Second)
 	for {
-		_, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "PROBE", Subjects: []string{"probe.>"}, Replicas: 3})
+		// Each try has a deadline of its own: a request sent before the cluster has a leader is never
+		// answered, and on the test's context it would wait out all of it.
+		try, done := context.WithTimeout(ctx, 2*time.Second)
+		_, err := js.CreateStream(try, jetstream.StreamConfig{Name: "PROBE", Subjects: []string{"probe.>"}, Replicas: 3})
+		done()
 		if err == nil {
 			_ = js.DeleteStream(ctx, "PROBE")
 			return c

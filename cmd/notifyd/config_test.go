@@ -2,6 +2,8 @@ package main
 
 import (
 	"errors"
+	"log/slog"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -130,6 +132,21 @@ func TestEngineProblemsAreNamedByTheEnginesOwnRules(t *testing.T) {
 	}
 }
 
+// R-05: a refresh interval that is not positive would panic the ticker at start-up, so it is refused here.
+func TestAProviderRefreshThatIsNotPositiveIsRefused(t *testing.T) {
+	t.Parallel()
+	for name, v := range map[string]string{"zero": "0s", "negative": "-1m"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			kv := good()
+			kv["NOTIFY_PROVIDER_REFRESH"] = v
+			if _, err := LoadConfig(env(kv)); err == nil || !strings.Contains(err.Error(), "NOTIFY_PROVIDER_REFRESH") {
+				t.Fatalf("%s: err = %v, want NOTIFY_PROVIDER_REFRESH refused", v, err)
+			}
+		})
+	}
+}
+
 func TestTheKeyCacheIsConfigurable(t *testing.T) {
 	t.Parallel()
 	c, err := LoadConfig(env(good()))
@@ -188,6 +205,172 @@ func TestResendWebhookSecretsAreRefusedWhenTheyWouldBeWrong(t *testing.T) {
 			}
 			if strings.Contains(err.Error(), "MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw") {
 				t.Fatalf("err = %v repeats the secret", err)
+			}
+		})
+	}
+}
+
+// R-02: /metrics is served on a listener of its own, :9100 unless it is set or turned off.
+func TestTheMetricsListenerIsConfigurable(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ set, want string }{
+		"unset is the default": {"", ":9100"},
+		"an address":           {"127.0.0.1:9191", "127.0.0.1:9191"},
+		"off":                  {"off", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			kv := good()
+			kv["NOTIFY_METRICS_ADDR"] = tc.set
+			c, err := LoadConfig(env(kv))
+			if err != nil || c.MetricsAddr != tc.want {
+				t.Fatalf("MetricsAddr = %q, %v, want %q", c.MetricsAddr, err, tc.want)
+			}
+		})
+	}
+}
+
+// R-03: the shutdown grace defaults to the lease, which every send finishes within, and is positive.
+func TestTheShutdownGraceDefaultsToTheLease(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		set  map[string]string
+		want time.Duration
+		bad  bool
+	}{
+		"unset":           {nil, 5 * time.Minute, false},
+		"follows a lease": {map[string]string{"NOTIFY_CLAIM_LEASE": "2m"}, 2 * time.Minute, false},
+		"set":             {map[string]string{"NOTIFY_SHUTDOWN_GRACE": "20s"}, 20 * time.Second, false},
+		"zero is refused": {map[string]string{"NOTIFY_SHUTDOWN_GRACE": "0s"}, 0, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			kv := good()
+			maps.Copy(kv, tc.set)
+			c, err := LoadConfig(env(kv))
+			if tc.bad {
+				if err == nil || !strings.Contains(err.Error(), "NOTIFY_SHUTDOWN_GRACE") {
+					t.Fatalf("err = %v, want NOTIFY_SHUTDOWN_GRACE refused", err)
+				}
+				return
+			}
+			if err != nil || c.ShutdownGrace != tc.want {
+				t.Fatalf("ShutdownGrace = %v, %v, want %v", c.ShutdownGrace, err, tc.want)
+			}
+		})
+	}
+}
+
+// R-09: the live streams a process holds are bounded, in all and for one recipient.
+func TestTheStreamLimitsAreConfigurable(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		set              map[string]string
+		total, perPerson int
+		refused          string
+	}{
+		"unset is the default":                 {nil, 10_000, 5, ""},
+		"set":                                  {map[string]string{"NOTIFY_MAX_STREAMS": "50", "NOTIFY_MAX_STREAMS_PER_RECIPIENT": "2"}, 50, 2, ""},
+		"no streams at all is not a limit":     {map[string]string{"NOTIFY_MAX_STREAMS": "0"}, 0, 0, "NOTIFY_MAX_STREAMS"},
+		"a recipient's limit must be positive": {map[string]string{"NOTIFY_MAX_STREAMS_PER_RECIPIENT": "-1"}, 0, 0, "NOTIFY_MAX_STREAMS_PER_RECIPIENT"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			kv := good()
+			maps.Copy(kv, tc.set)
+			c, err := LoadConfig(env(kv))
+			if tc.refused != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.refused+":") {
+					t.Fatalf("err = %v, want %s refused", err, tc.refused)
+				}
+				return
+			}
+			if err != nil || c.MaxStreams != tc.total || c.MaxStreamsPerRecipient != tc.perPerson {
+				t.Fatalf("limits = %d, %d, %v, want %d, %d", c.MaxStreams, c.MaxStreamsPerRecipient, err, tc.total, tc.perPerson)
+			}
+		})
+	}
+}
+
+// R-16: how many messages of the ingest a process handles at once.
+func TestTheIngestConcurrencyIsConfigurable(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		set     string
+		want    int
+		refused bool
+	}{
+		"unset is the default":   {"", 8, false},
+		"set":                    {"32", 32, false},
+		"none at all is refused": {"0", 0, true},
+		"a word is refused":      {"many", 0, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			kv := good()
+			if tc.set != "" {
+				kv["NOTIFY_INGEST_CONCURRENCY"] = tc.set
+			}
+			c, err := LoadConfig(env(kv))
+			if tc.refused {
+				if err == nil || !strings.Contains(err.Error(), "NOTIFY_INGEST_CONCURRENCY:") {
+					t.Fatalf("err = %v, want NOTIFY_INGEST_CONCURRENCY refused", err)
+				}
+				return
+			}
+			if err != nil || c.NATSConcurrency != tc.want {
+				t.Fatalf("concurrency = %d, %v, want %d", c.NATSConcurrency, err, tc.want)
+			}
+		})
+	}
+}
+
+// R-18. The owner's address is optional: without it the one role does everything, as before.
+func TestTheOwnerDSNIsOptional(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ set, want string }{
+		"unset": {"", ""},
+		"set":   {" postgres://notify_owner@db/notify ", "postgres://notify_owner@db/notify"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			kv := good()
+			kv["NOTIFY_PG_OWNER_DSN"] = tc.set
+			cfg, err := LoadConfig(env(kv))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.OwnerDSN != tc.want {
+				t.Errorf("OwnerDSN = %q, want %q", cfg.OwnerDSN, tc.want)
+			}
+		})
+	}
+}
+
+// R-32: NOTIFY_LOG_LEVEL is read, info without it, and anything that is not a level is refused with the rest.
+func TestTheLogLevelIsConfigurable(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		set  string
+		want slog.Level
+		bad  bool
+	}{
+		"unset":       {"", slog.LevelInfo, false},
+		"debug":       {"debug", slog.LevelDebug, false},
+		"warn":        {"Warn", slog.LevelWarn, false},
+		"error":       {"error", slog.LevelError, false},
+		"not a level": {"loud", slog.LevelInfo, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			kv := good()
+			kv["NOTIFY_LOG_LEVEL"] = tc.set
+			c, err := LoadConfig(env(kv))
+			switch {
+			case tc.bad && (err == nil || !strings.Contains(err.Error(), "NOTIFY_LOG_LEVEL")):
+				t.Fatalf("err = %v, want NOTIFY_LOG_LEVEL refused", err)
+			case !tc.bad && (err != nil || c.LogLevel != tc.want):
+				t.Fatalf("LogLevel = %v, %v, want %v", c.LogLevel, err, tc.want)
 			}
 		})
 	}

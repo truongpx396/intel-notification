@@ -27,25 +27,40 @@ VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb)
 ON CONFLICT (realm, tenant_kind, tenant_id, idem_key) DO NOTHING
 RETURNING id::text`
 
-// existingBroadcastSQL reads the id a replayed key was accepted as.
+// existingBroadcastSQL reads the id a replayed key was accepted as, and whether what
+// arrives now under it asks for something else (D68): another audience, other
+// recipients, in whatever order, or another message. The priority is left out, as it
+// is for a notification.
 const existingBroadcastSQL = `
-SELECT id::text FROM notification_broadcasts
+SELECT id::text,
+       (audience,
+        (SELECT jsonb_agg(r ORDER BY r) FROM jsonb_array_elements(recipients) AS r),
+        request - 'priority')
+       IS DISTINCT FROM
+       ($5::text,
+        (SELECT jsonb_agg(r ORDER BY r) FROM jsonb_array_elements($6::jsonb) AS r),
+        $7::jsonb - 'priority')
+  FROM notification_broadcasts
  WHERE realm = $1 AND tenant_kind = $2 AND tenant_id = $3 AND idem_key = $4`
 
-// leaseBroadcastSQL takes the oldest pending broadcast that no live lease holds, under a
-// new token. SKIP LOCKED hands workers that look at once different broadcasts, and a lone
+// leaseBroadcastSQL takes, of the pending broadcasts no live lease holds, the one that has waited
+// longest for a turn: one that has never had a turn first, oldest first, and then the one whose
+// last turn was longest ago (D64). Each lease is a turn, so a broadcast with many pages does
+// not hold back the ones created after it, and one whose page never commits waits behind the rest
+// too. SKIP LOCKED hands workers that look at once different broadcasts, and a lone
 // one to exactly one of them. The lease is the database's clock, as every lease in the
 // engine is. $1 is the lease in microseconds.
 const leaseBroadcastSQL = `
 UPDATE notification_broadcasts b
    SET lease_token = gen_random_uuid(),
-       lease_expires_at = now() + $1::bigint * interval '1 microsecond'
+       lease_expires_at = now() + $1::bigint * interval '1 microsecond',
+       last_leased_at = now()
  WHERE (b.realm, b.tenant_kind, b.tenant_id, b.idem_key) = (
          SELECT realm, tenant_kind, tenant_id, idem_key
            FROM notification_broadcasts
           WHERE status = 'pending'
             AND (lease_expires_at IS NULL OR lease_expires_at < now())
-          ORDER BY created_at
+          ORDER BY last_leased_at NULLS FIRST, created_at
           LIMIT 1
             FOR UPDATE SKIP LOCKED)
 RETURNING b.id::text, b.realm, b.tenant_kind, b.tenant_id, b.idem_key, b.audience,
@@ -56,7 +71,9 @@ RETURNING b.id::text, b.realm, b.tenant_kind, b.tenant_id, b.idem_key, b.audienc
 // whose broadcast is done, matches nothing and its page is discarded. The lease is
 // released with the commit, so the next page is for whoever looks first and no one waits
 // for a lease the page no longer needs. The token is compared as text: a malformed one
-// matches nothing, instead of failing the cast.
+// matches nothing, instead of failing the cast. The last page empties an inline list: it
+// names people, and nothing reads it once the broadcast is complete (D35). Emptied, not
+// NULLed, because the row's CHECK says which kind of broadcast it is.
 //
 //	$1-$4 the broadcast's key  $5 the lease token  $6 the next cursor  $7 whether this was the last page
 const advanceBroadcastSQL = `
@@ -64,6 +81,7 @@ UPDATE notification_broadcasts
    SET cursor = $6,
        status = CASE WHEN $7::boolean THEN 'completed' ELSE status END,
        completed_at = CASE WHEN $7::boolean THEN now() ELSE completed_at END,
+       recipients = CASE WHEN $7::boolean AND recipients IS NOT NULL THEN '[]'::jsonb ELSE recipients END,
        lease_token = NULL, lease_expires_at = NULL
  WHERE realm = $1 AND tenant_kind = $2 AND tenant_id = $3 AND idem_key = $4
    AND status = 'pending' AND lease_token::text = $5`
@@ -137,9 +155,10 @@ func (s *Store) CreateBroadcast(ctx context.Context, realm domain.Realm, b domai
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return domain.BroadcastReceipt{}, fmt.Errorf("create broadcast: %w", err)
 		}
-		err = s.pool.QueryRow(ctx, existingBroadcastSQL, key...).Scan(&id)
+		var mismatch bool
+		err = s.pool.QueryRow(ctx, existingBroadcastSQL, append(key, audience, recipients, request)...).Scan(&id, &mismatch)
 		if err == nil {
-			return domain.BroadcastReceipt{BroadcastID: id}, nil
+			return domain.BroadcastReceipt{BroadcastID: id, ContentMismatch: mismatch}, nil
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return domain.BroadcastReceipt{}, fmt.Errorf("create broadcast: replay: %w", err)
@@ -230,16 +249,14 @@ func (s *Store) CommitBroadcastPage(ctx context.Context, job domain.BroadcastJob
 		if tag.RowsAffected() == 0 {
 			return domain.ErrBroadcastLeaseLost
 		}
-		applied := 0
+		writes := make([]pageWrite, len(page))
 		for i, it := range page {
-			id := domain.Identity{Realm: job.Realm, Tenant: tenant, Recipient: it.Notification.Recipient}
-			receipt, err := s.persist(ctx, tx, id, it.Notification, it.Plan)
-			if err != nil {
-				return fmt.Errorf("commit broadcast page: item %d: %w", i, err)
-			}
-			if receipt.Applied {
-				applied++ // a replay, the guard's, wrote nothing and is not counted
-			}
+			writes[i] = pageWrite{id: domain.Identity{Realm: job.Realm, Tenant: tenant, Recipient: it.Notification.Recipient},
+				n: it.Notification, plan: it.Plan}
+		}
+		applied, err := s.persistPage(ctx, tx, writes)
+		if err != nil {
+			return fmt.Errorf("commit broadcast page: %w", err)
 		}
 		if _, err := tx.Exec(ctx, countBroadcastSQL, append(key[:4:4], applied)...); err != nil {
 			return fmt.Errorf("commit broadcast page: count: %w", err)

@@ -60,8 +60,9 @@ realm = current_setting('notify.realm', true) AND tenant_kind = … AND tenant_i
 
 Three rules make it hold ([D17](design-decisions.md#d17)):
 
-- **Forced**, because the worker connects as the table owner, and an owner bypasses its own policy
-  unless forced.
+- **Forced**, because an owner bypasses its own policy unless forced, and a deployment with one role
+  serves as the owner. A role that owns nothing is held by `ENABLE` alone, and cannot switch it off
+  ([D65](design-decisions.md#d65), TEST 16).
 - **On every partition**, because PostgreSQL applies a partitioned table's policy only to queries
   through the parent. Partition provisioning calls `notify_apply_recipient_scope()` for each new
   partition, and TEST 5 fails if any partition lacks it. `Maintenance.CheckPartitions` reports, from
@@ -142,7 +143,8 @@ leaves when its delivery finishes ([D20](design-decisions.md#d20)), so the table
 | `quiet_hours_override` | A critical delivery inside quiet hours ([D9](design-decisions.md#d9)) |
 
 Unique on `(notification_id, channel, address_key)` and on `(digest_id, address_key)`. The claim rides
-`(shard, next_attempt_at)`; bulk tenant deferral rides `(realm, tenant, channel, next_attempt_at)`.
+`(shard, next_attempt_at)`, and takes a shard's critical rows first by a partial index of the same columns
+([D69](design-decisions.md#d69)); bulk tenant deferral rides `(realm, tenant, channel, next_attempt_at)`.
 Autovacuum runs at 1% dead tuples, because every claim, retry and deferral is an `UPDATE`, and the
 fillfactor is 60 so an update's new row version fits in the same page.
 
@@ -158,8 +160,9 @@ so a bounce callback finds its delivery — and the latest `provider_status`. Ra
 
 One row per broadcast, keyed by `(realm, tenant, idem_key)` — its own idempotency guard. Holds either an
 `audience` selector or an inline `recipients` list, the request template, the resolver `cursor`, a lease,
-and a status. Each page's notifications commit with the cursor advance (NR-020). Completed rows are
-deleted after the idempotency window.
+and a status. Each page's notifications commit with the cursor advance (NR-020). `last_leased_at` is when the
+job last took a turn: a lease takes the pending job that has waited longest, so broadcasts alternate pages
+([D64](design-decisions.md#d64)). Completed rows are deleted after the idempotency window.
 
 ### `notification_preferences` — recipient choices
 
@@ -189,11 +192,14 @@ it before every delivery. Keyed by hash so it can outlive the recipient's erasur
 
 Only `max_attempts`, `rejected` and bus `poison` ([D8](design-decisions.md#d8)). Carries identity (for
 filtering and erasure), the queue row as `payload` — never rendered content — the reason, attempts, last
-error, and `replayed_at`. Partitioned, retained for `DeadLetterRetention`.
+error, and `replayed_at`. A bus poison carries the identity its body names and the body, or, when the body
+does not name both, only its hash and size ([D35](design-decisions.md#d35)). Partitioned, retained for
+`DeadLetterRetention`.
 
 ### `digest_buffer` — coalescing windows
 
-One row per window; `member_ids` bounded by `DigestMax`. At most one window per
+One row per window; `member_ids` bounded by `DigestMax`, with each member's `created_at` beside it in
+`member_created_at`, so the members are read from the inbox months they are in and no other. At most one window per
 `(recipient, topic, channel)` has `sealed_at IS NULL`; a full or due window is sealed, then flushed once
 ([D4](design-decisions.md#d4)). Flushed windows whose delivery finished are deleted by
 `Maintenance.ExpireDigests`. A window is never flushed before it is sealed, so a digest cannot miss

@@ -65,8 +65,12 @@ func (c *Catalog) PutTemplate(ctx context.Context, realm domain.Realm, t domain.
 	if err := t.Validate(); err != nil {
 		return domain.Template{}, fmt.Errorf("put template: %w", err)
 	}
-	if _, ok := c.channels.Get(t.Channel); !ok {
+	channel, ok := c.channels.Get(t.Channel)
+	if !ok {
 		return domain.Template{}, fmt.Errorf("put template: %w", unknownChannel("Channel", t.Channel))
+	}
+	if err := t.ValidateFor(channel.Capabilities().BodyFormat); err != nil {
+		return domain.Template{}, fmt.Errorf("put template: %w", err)
 	}
 	return c.templates.PutTemplate(ctx, realm, t)
 }

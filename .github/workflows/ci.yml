@@ -41,7 +41,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod   # the toolchain directive: go1.26.8
+          go-version-file: go.mod   # the toolchain directive: go1.26.12
       # The extraction guarantee, as a gate: the module builds and its tests
       # pass in a checkout containing only this module -- no host, no replace
       # directives (NS-009).
@@ -86,6 +86,32 @@ jobs:
         run: |
           go install github.com/fe3dback/go-arch-lint@v1.19.0
           make arch-lint
+
+  vuln:
+    name: known vulnerabilities (govulncheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # Fails when the code reaches a function with a published vulnerability, in a module or in the
+      # standard library of the toolchain go.mod names. The fix is then an upgrade of one of the two.
+      - name: govulncheck
+        run: make vuln
+
+  fuzz:
+    name: fuzz the parsers (short)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # A short search from the seeds on every change. A failure prints the input: add it under the package's
+      # testdata/fuzz, with the fix.
+      - name: Fuzz each target
+        run: make fuzz FUZZTIME=20s
 
   proto:
     name: proto (lint, generated code, breaking changes)

@@ -2,6 +2,8 @@ package notifytest
 
 import (
 	"errors"
+	"maps"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -443,6 +445,48 @@ func PreferenceStoreContract(t *testing.T, newStore PreferenceStoreFactory) {
 		})
 	})
 
+	t.Run("many tenant defaults are set together or not at all", func(t *testing.T) {
+		t.Parallel()
+		p := newStore(t)
+		row := func(ch domain.ChannelKind, enabled bool) domain.TenantPreference {
+			return domain.TenantPreference{Tenant: prefAlice.Tenant, Topic: "invite", Channel: ch, Enabled: enabled}
+		}
+		resolve := func() map[domain.ChannelKind]bool {
+			t.Helper()
+			rs, err := p.Resolve(t.Context(), prefAlice, "invite", prefInviteDef)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := map[domain.ChannelKind]bool{}
+			for _, r := range rs {
+				if r.Source == domain.SourceTenant {
+					out[r.Channel] = r.Enabled
+				}
+			}
+			return out
+		}
+		bad := row("", true)
+		if err := p.SetTenants(t.Context(), prefAlice.Realm, []domain.TenantPreference{row("slack", true), bad}); err == nil {
+			t.Fatal("a set with a row that names no channel was accepted")
+		}
+		if got := resolve(); len(got) != 0 {
+			t.Fatalf("after a refused set the tenant's rows are %v, want none", got)
+		}
+		// A later row for the same pair replaces an earlier one.
+		if err := p.SetTenants(t.Context(), prefAlice.Realm, []domain.TenantPreference{row("slack", true), row("push", true), row("slack", false)}); err != nil {
+			t.Fatal(err)
+		}
+		if got := resolve(); !maps.Equal(got, map[domain.ChannelKind]bool{"slack": false, "push": true}) {
+			t.Fatalf("the tenant's rows = %v, want slack off and push on", got)
+		}
+		if err := p.SetTenants(t.Context(), "", []domain.TenantPreference{row("push", true)}); err == nil {
+			t.Error("defaults in no realm were accepted")
+		}
+		if err := p.SetTenants(t.Context(), prefAlice.Realm, nil); err != nil {
+			t.Errorf("an empty set = %v, want nothing to do", err)
+		}
+	})
+
 	t.Run("the schedule round-trips", func(t *testing.T) {
 		t.Parallel()
 		p := newStore(t)
@@ -498,6 +542,66 @@ func PreferenceStoreContract(t *testing.T, newStore PreferenceStoreFactory) {
 		}
 	})
 
+	// R-15: a page of a broadcast reads its recipients together, and must answer each exactly as
+	// reading them one at a time does: their own rows, their own tenant's and realm's defaults.
+	t.Run("many at once answer as one at a time", func(t *testing.T) {
+		t.Parallel()
+		p := newStore(t)
+		bob, carol := prefWho("aisat", "w1", "bob"), prefWho("aisat", "w1", "carol")
+		dave, erin := prefWho("aisat", "w2", "dave"), prefWho("other", "w1", "alice")
+		prefSetRecipient(t, p, prefAlice, "email", false)
+		prefSetRecipient(t, p, bob, "push", true)
+		prefSetTenant(t, p, prefAlice, "sms", false, true)
+		prefSetTenant(t, p, dave, "in_app", false, false)
+		for id, s := range map[domain.Identity]domain.DeliverySchedule{
+			carol: {QuietStart: "22:00", QuietEnd: "07:00", Timezone: "Europe/Paris"},
+			bob:   {Digest: time.Hour},
+		} {
+			if err := p.SetSchedule(t.Context(), id, s); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		ids := []domain.Identity{bob, prefAlice, dave, carol, erin, prefAlice}
+		resolved, err := p.ResolveMany(t.Context(), ids, "invite", prefInviteDef)
+		if err != nil || len(resolved) != len(ids) {
+			t.Fatalf("ResolveMany = %d answers, %v, want one for each of %d", len(resolved), err, len(ids))
+		}
+		schedules, err := p.ScheduleMany(t.Context(), ids)
+		if err != nil || len(schedules) != len(ids) {
+			t.Fatalf("ScheduleMany = %d answers, %v, want one for each of %d", len(schedules), err, len(ids))
+		}
+		for i, id := range ids {
+			want, err := p.Resolve(t.Context(), id, "invite", prefInviteDef)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(resolved[i], want) {
+				t.Errorf("answer %d (%s/%s): ResolveMany = %+v, Resolve = %+v", i, id.Tenant.ID, id.Recipient.ID, resolved[i], want)
+			}
+			wantSchedule, err := p.Schedule(t.Context(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if schedules[i] != wantSchedule {
+				t.Errorf("answer %d (%s/%s): ScheduleMany = %+v, Schedule = %+v", i, id.Tenant.ID, id.Recipient.ID, schedules[i], wantSchedule)
+			}
+		}
+
+		if got, err := p.ResolveMany(t.Context(), nil, "invite", prefInviteDef); err != nil || len(got) != 0 {
+			t.Errorf("ResolveMany of nobody = %v, %v", got, err)
+		}
+		if got, err := p.ScheduleMany(t.Context(), nil); err != nil || len(got) != 0 {
+			t.Errorf("ScheduleMany of nobody = %v, %v", got, err)
+		}
+		bad := []domain.Identity{prefAlice, prefWho("aisat", "w1", "")}
+		if _, err := p.ResolveMany(t.Context(), bad, "invite", prefInviteDef); err == nil {
+			t.Error("ResolveMany accepted an identity with an empty recipient, which would equal an unset scope (D17)")
+		}
+		if _, err := p.ScheduleMany(t.Context(), bad); err == nil {
+			t.Error("ScheduleMany accepted an identity with an empty recipient")
+		}
+	})
 }
 
 var (

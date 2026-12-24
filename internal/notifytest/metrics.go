@@ -1,8 +1,10 @@
 package notifytest
 
 import (
+	"fmt"
 	"maps"
 	"sync"
+	"time"
 
 	"github.com/truongpx396/intel-notification/ports"
 )
@@ -20,11 +22,21 @@ type Metrics struct {
 	mu     sync.Mutex
 	events []MetricEvent
 	gauges map[string]float64
+	series map[string]float64
+	timed  []Observation
+}
+
+// Observation is one duration the engine reported.
+type Observation struct {
+	Name     string
+	Duration time.Duration
+	Labels   map[string]string
 }
 
 var (
 	_ ports.Metrics      = (*Metrics)(nil)
 	_ ports.GaugeMetrics = (*Metrics)(nil)
+	_ ports.TimedMetrics = (*Metrics)(nil)
 )
 
 // NewMetrics returns a Metrics that has counted nothing.
@@ -75,15 +87,51 @@ func (m *Metrics) Events() []MetricEvent {
 	return out
 }
 
-// Gauge implements ports.GaugeMetrics. A gauge is kept by name, whatever its labels, and
-// is not an increment: Count does not see it.
-func (m *Metrics) Gauge(name string, value float64, _ map[string]string) {
+// Gauge implements ports.GaugeMetrics. A gauge is kept by name, and by name and labels,
+// and is not an increment: Count does not see it.
+func (m *Metrics) Gauge(name string, value float64, labels map[string]string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.gauges == nil {
-		m.gauges = map[string]float64{}
+		m.gauges, m.series = map[string]float64{}, map[string]float64{}
 	}
 	m.gauges[name] = value
+	m.series[seriesKey(name, labels)] = value
+}
+
+// GaugeWith is the last value of the gauge called name with exactly these labels, and
+// whether it was ever set.
+func (m *Metrics) GaugeWith(name string, labels map[string]string) (float64, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.series[seriesKey(name, labels)]
+	return v, ok
+}
+
+// Observe implements ports.TimedMetrics.
+func (m *Metrics) Observe(name string, d time.Duration, labels map[string]string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.timed = append(m.timed, Observation{Name: name, Duration: d, Labels: maps.Clone(labels)})
+}
+
+// Observed lists the durations reported under name, in order.
+func (m *Metrics) Observed(name string) []Observation {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []Observation
+	for _, o := range m.timed {
+		if o.Name == name {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+// seriesKey is one series: fmt writes a map's keys sorted, so the same labels always read
+// the same.
+func seriesKey(name string, labels map[string]string) string {
+	return fmt.Sprintf("%s%v", name, labels)
 }
 
 // GaugeValue is the last value the gauge called name was set to, and whether it was

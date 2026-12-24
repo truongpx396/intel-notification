@@ -44,46 +44,75 @@ SELECT channel, enabled, locked FROM notification_tenant_preferences
 
 // Resolve implements ports.PreferenceStore.
 func (p *Preferences) Resolve(ctx context.Context, id domain.Identity, topic domain.Topic, def domain.TopicDef) ([]domain.ResolvedPreference, error) {
-	recipient := map[domain.ChannelKind]bool{}
-	tenant := map[domain.ChannelKind]domain.TenantChoice{}
-	err := readScoped(ctx, p.pool, id, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, recipientPrefsSQL, append(identityArgs(id), string(topic))...)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var ch string
-			var enabled bool
-			if err := rows.Scan(&ch, &enabled); err != nil {
-				rows.Close()
-				return err
-			}
-			recipient[domain.ChannelKind(ch)] = enabled
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
+	out, err := p.ResolveMany(ctx, []domain.Identity{id}, topic, def)
+	if err != nil {
+		return nil, err
+	}
+	return out[0], nil
+}
 
-		rows, err = tx.Query(ctx, tenantPrefsSQL, string(id.Realm), id.Tenant.Kind, id.Tenant.ID, string(topic))
-		if err != nil {
-			return err
+// tenantOf names a tenant within a realm.
+type tenantOf struct {
+	realm  domain.Realm
+	tenant domain.Tenant
+}
+
+// ResolveMany implements ports.PreferenceStore. The recipient's rows are under a policy that
+// admits one recipient at a time, so each identity sets its own scope and is read under it; the
+// statements are sent together, in one batch, so a page costs one round trip and not one per
+// recipient. A tenant's defaults are read once however many of its recipients are asked about.
+func (p *Preferences) ResolveMany(ctx context.Context, ids []domain.Identity, topic domain.Topic, def domain.TopicDef) ([][]domain.ResolvedPreference, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	recipient := make([]map[domain.ChannelKind]bool, len(ids))
+	tenants := map[tenantOf]map[domain.ChannelKind]domain.TenantChoice{}
+	var order []tenantOf
+	for _, id := range ids {
+		if err := id.Validate(); err != nil {
+			return nil, fmt.Errorf("resolve preferences: %w", err)
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var ch string
-			var choice domain.TenantChoice
-			if err := rows.Scan(&ch, &choice.Enabled, &choice.Locked); err != nil {
+		k := tenantOf{id.Realm, id.Tenant}
+		if _, seen := tenants[k]; !seen {
+			tenants[k] = map[domain.ChannelKind]domain.TenantChoice{}
+			order = append(order, k)
+		}
+	}
+
+	err := readBatch(ctx, p.pool, func(b *pgx.Batch) {
+		for i, id := range ids {
+			recipient[i] = map[domain.ChannelKind]bool{}
+			queueScope(b, id)
+			b.Queue(recipientPrefsSQL, append(identityArgs(id), string(topic))...).Query(func(rows pgx.Rows) error {
+				var ch string
+				var enabled bool
+				_, err := pgx.ForEachRow(rows, []any{&ch, &enabled}, func() error {
+					recipient[i][domain.ChannelKind(ch)] = enabled
+					return nil
+				})
 				return err
-			}
-			tenant[domain.ChannelKind(ch)] = choice
+			})
 		}
-		return rows.Err()
+		for _, k := range order {
+			b.Queue(tenantPrefsSQL, string(k.realm), k.tenant.Kind, k.tenant.ID, string(topic)).Query(func(rows pgx.Rows) error {
+				var ch string
+				var choice domain.TenantChoice
+				_, err := pgx.ForEachRow(rows, []any{&ch, &choice.Enabled, &choice.Locked}, func() error {
+					tenants[k][domain.ChannelKind(ch)] = choice
+					return nil
+				})
+				return err
+			})
+		}
 	})
 	if err != nil {
 		return nil, fmt.Errorf("resolve preferences: %w", err)
 	}
-	return domain.ResolvePreferences(topic, def, recipient, tenant), nil
+	out := make([][]domain.ResolvedPreference, len(ids))
+	for i, id := range ids {
+		out[i] = domain.ResolvePreferences(topic, def, recipient[i], tenants[tenantOf{id.Realm, id.Tenant}])
+	}
+	return out, nil
 }
 
 // setPrefsSQL upserts a call's pairs in one statement: $7-$9 are parallel arrays,
@@ -157,6 +186,32 @@ func (p *Preferences) SetTenant(ctx context.Context, realm domain.Realm, tp doma
 	return nil
 }
 
+// SetTenants implements ports.PreferenceStore: the rows are sent together, in one transaction.
+func (p *Preferences) SetTenants(ctx context.Context, realm domain.Realm, ps []domain.TenantPreference) error {
+	if realm == "" {
+		return errors.New("set tenant preferences: realm is required")
+	}
+	now := p.clock.Now()
+	batch := &pgx.Batch{}
+	for i, tp := range ps {
+		if err := tp.Validate(); err != nil {
+			return fmt.Errorf("set tenant preferences: row %d: %w", i, err)
+		}
+		batch.Queue(setTenantPrefSQL, string(realm), tp.Tenant.Kind, tp.Tenant.ID,
+			string(tp.Topic), string(tp.Channel), tp.Enabled, tp.Locked, now)
+	}
+	if len(ps) == 0 {
+		return nil
+	}
+	err := pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error {
+		return tx.SendBatch(ctx, batch).Close()
+	})
+	if err != nil {
+		return fmt.Errorf("set tenant preferences: %w", err)
+	}
+	return nil
+}
+
 // scheduleSQL reads a recipient's schedule. A clock time is read as HH24:MI:SS, and
 // the digest window as whole microseconds.
 const scheduleSQL = `
@@ -168,25 +223,44 @@ SELECT coalesce(to_char(quiet_start, 'HH24:MI:SS'), ''), coalesce(to_char(quiet_
 // Schedule implements ports.PreferenceStore. A recipient with no row has the zero
 // schedule: immediate delivery, no quiet hours.
 func (p *Preferences) Schedule(ctx context.Context, id domain.Identity) (domain.DeliverySchedule, error) {
-	var s domain.DeliverySchedule
-	err := readScoped(ctx, p.pool, id, func(tx pgx.Tx) error {
-		var start, end string
-		var micros int64
-		err := tx.QueryRow(ctx, scheduleSQL, identityArgs(id)...).Scan(&start, &end, &s.Timezone, &micros)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
+	out, err := p.ScheduleMany(ctx, []domain.Identity{id})
+	if err != nil {
+		return domain.DeliverySchedule{}, err
+	}
+	return out[0], nil
+}
+
+// ScheduleMany implements ports.PreferenceStore, reading each recipient under their own scope
+// and sending the reads together, as ResolveMany does.
+func (p *Preferences) ScheduleMany(ctx context.Context, ids []domain.Identity) ([]domain.DeliverySchedule, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	for _, id := range ids {
+		if err := id.Validate(); err != nil {
+			return nil, fmt.Errorf("schedule: %w", err)
 		}
-		if err != nil {
-			return err
+	}
+	out := make([]domain.DeliverySchedule, len(ids))
+	err := readBatch(ctx, p.pool, func(b *pgx.Batch) {
+		for i, id := range ids {
+			queueScope(b, id)
+			b.Queue(scheduleSQL, identityArgs(id)...).Query(func(rows pgx.Rows) error {
+				var start, end, zone string
+				var micros int64
+				_, err := pgx.ForEachRow(rows, []any{&start, &end, &zone, &micros}, func() error {
+					out[i] = domain.DeliverySchedule{QuietStart: clockTime(start), QuietEnd: clockTime(end),
+						Timezone: zone, Digest: time.Duration(micros) * time.Microsecond}
+					return nil
+				})
+				return err
+			})
 		}
-		s.QuietStart, s.QuietEnd = clockTime(start), clockTime(end)
-		s.Digest = time.Duration(micros) * time.Microsecond
-		return nil
 	})
 	if err != nil {
-		return domain.DeliverySchedule{}, fmt.Errorf("schedule: %w", err)
+		return nil, fmt.Errorf("schedule: %w", err)
 	}
-	return s, nil
+	return out, nil
 }
 
 // clockTime is a stored time as the schedule writes it: "22:00", or with seconds

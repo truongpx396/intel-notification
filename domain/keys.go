@@ -3,7 +3,9 @@ package domain
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -65,6 +67,51 @@ func PreCheckKey(id Identity, idemKey string) string {
 	return "notify:applied:" + string(id.Realm) + ":" +
 		sha256Hex(Canonical(string(id.Realm), id.Tenant.Kind, id.Tenant.ID,
 			id.Recipient.Kind, id.Recipient.ID, idemKey))
+}
+
+// ContentFingerprint stands for what a notification says, so that a replay of its
+// key can be told from the same key used for something else (D68). It is made of the
+// topic, title, body, data and payload. What a retry of one event may change is not
+// in it: the times, the priority (a topic's default can change between attempts) and
+// the attributes (a trace id differs on every one). It is "" when Data cannot be
+// encoded, and then nothing is compared.
+func ContentFingerprint(n Notification) string {
+	data, err := jsonObjectText(n.Data)
+	if err != nil {
+		return ""
+	}
+	payload, err := jsonObjectText(n.Payload)
+	if err != nil {
+		return ""
+	}
+	return sha256Hex(Canonical("content", string(n.Topic), n.Title, n.Body, data, payload))
+}
+
+// jsonObjectText is m as JSON with its keys sorted. A nil map and an empty one are
+// both "{}", as both are stored.
+func jsonObjectText[V any](m map[string]V) (string, error) {
+	if len(m) == 0 {
+		return "{}", nil
+	}
+	b, err := json.Marshal(m)
+	return string(b), err
+}
+
+// PreCheckEntry is what the pre-check remembers under a PreCheckKey: the
+// notification the key was accepted as, and the ContentFingerprint of what it said.
+func PreCheckEntry(notificationID, fingerprint string) string {
+	return notificationID + "|" + fingerprint
+}
+
+// ParsePreCheckEntry is the reverse of PreCheckEntry. It splits at the last "|",
+// which a fingerprint never holds and a host's own notification id may. An entry
+// with none is an id alone, and yields the fingerprint "".
+func ParsePreCheckEntry(entry string) (notificationID, fingerprint string) {
+	i := strings.LastIndexByte(entry, '|')
+	if i < 0 {
+		return entry, ""
+	}
+	return entry[:i], entry[i+1:]
 }
 
 // StreamKey is the live nudge channel for one identity (D16). The braces are a

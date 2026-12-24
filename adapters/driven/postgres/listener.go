@@ -15,7 +15,7 @@ const dispatchChannel = "notify_dispatch"
 
 // Listener implements ports.WakeSource over one dedicated connection (D22). It is the
 // listening end of [WithNotify], and a latency optimisation over polling: it can fail,
-// and the dispatcher polls on.
+// and the dispatcher polls on and listens again.
 //
 // LISTEN is a property of a session, so this needs a direct connection to PostgreSQL.
 // Behind a transaction-pooling proxy the registration lands on whichever backend the

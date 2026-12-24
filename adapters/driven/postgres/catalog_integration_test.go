@@ -3,8 +3,11 @@
 package postgres_test
 
 import (
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -34,6 +37,16 @@ func TestTemplatesRunTheRendererContract(t *testing.T) {
 	notifytest.TemplateRendererContract(t, func(t *testing.T) notifytest.TemplatesWorld {
 		t.Helper()
 		templates := postgres.NewTemplates(pgtest.New(t).Owner, postgres.WithDefaultLocale("en"))
+		return notifytest.TemplatesWorld{Renderer: templates, Writer: templates, DefaultLocale: "en"}
+	})
+}
+
+// R-19: with the active version kept, the renderer still keeps every promise of the contract.
+func TestTemplatesWithATTLRunTheRendererContract(t *testing.T) {
+	t.Parallel()
+	notifytest.TemplateRendererContract(t, func(t *testing.T) notifytest.TemplatesWorld {
+		t.Helper()
+		templates := postgres.NewTemplates(pgtest.New(t).Owner, postgres.WithDefaultLocale("en"), postgres.WithTemplateTTL(time.Hour))
 		return notifytest.TemplatesWorld{Renderer: templates, Writer: templates, DefaultLocale: "en"}
 	})
 }
@@ -283,7 +296,8 @@ func TestPoisonIsParkedOnceAsABusDeadLetter(t *testing.T) {
 	t.Parallel()
 	db := pgtest.New(t)
 	s := postgres.New(db.Owner, postgres.WithClock(fixedClock{time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)}))
-	msg := domain.PoisonMessage{Realm: "alpha", Key: "NOTIFY:7", Subject: "notify.ingest.alpha.e5a69683f60c0c5f", Body: []byte(`{"topic":"t"}`), Attempts: 1, Reason: "idem_key is required"}
+	msg := domain.PoisonMessage{Realm: "alpha", Key: "NOTIFY:7", Subject: "notify.ingest.alpha.e5a69683f60c0c5f", Body: []byte(`{"topic":"t"}`), Attempts: 1, Reason: "idem_key is required",
+		Tenant: domain.Tenant{Kind: "workspace", ID: "w1"}, Recipient: domain.Recipient{Kind: "user", ID: "ada"}}
 	for range 3 {
 		if err := s.RecordPoison(t.Context(), msg); err != nil {
 			t.Fatal(err)
@@ -298,8 +312,23 @@ func TestPoisonIsParkedOnceAsABusDeadLetter(t *testing.T) {
 	if err := db.Admin.QueryRow(t.Context(), `SELECT source, reason, last_error, payload->>'body', tenant_id FROM dead_letters`).Scan(&source, &reason, &lastErr, &body, &tenant); err != nil {
 		t.Fatal(err)
 	}
-	if source != "bus" || reason != "poison" || lastErr != "idem_key is required" || body != `{"topic":"t"}` || tenant != nil {
-		t.Fatalf("row = %q %q %q %q tenant=%v, want a bus poison holding what arrived and no tenant", source, reason, lastErr, body, tenant)
+	if source != "bus" || reason != "poison" || lastErr != "idem_key is required" || body != `{"topic":"t"}` || tenant == nil || *tenant != "w1" {
+		t.Fatalf("row = %q %q %q %q tenant=%v, want a bus poison holding what arrived, under the tenant it names", source, reason, lastErr, body, tenant)
+	}
+	// A body that names no one could not be erased for anyone, so it is not kept: only what
+	// tells it from another is.
+	unnamed := domain.PoisonMessage{Realm: "alpha", Key: "NOTIFY:6", Subject: msg.Subject, Body: []byte(`ada@example.com`), Attempts: 1, Reason: "not JSON"}
+	if err := s.RecordPoison(t.Context(), unnamed); err != nil {
+		t.Fatal(err)
+	}
+	var stored, sum string
+	var size int
+	if err := db.Admin.QueryRow(t.Context(), `SELECT payload::text, payload->>'body_sha256', (payload->>'body_size')::int, tenant_id
+                                               FROM dead_letters WHERE payload->>'key' = 'NOTIFY:6'`).Scan(&stored, &sum, &size, &tenant); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stored, "example.com") || size != len(unnamed.Body) || sum != fmt.Sprintf("%x", sha256.Sum256(unnamed.Body)) || tenant != nil {
+		t.Fatalf("payload = %s, tenant=%v, want the hash and size of a body that names no one, and not the body", stored, tenant)
 	}
 	// Another message is another dead letter, and a body that is not text is kept as base64.
 	other := msg

@@ -57,7 +57,7 @@ PRODUCERS — thin: build a Notification, call Notify (or NotifyTx inside their 
 │  Store.Claim(shard) — SKIP LOCKED + lease + fencing token                      │
 │  expired? canceled? → finish                                                   │
 │  AddressBook.Resolve → SuppressionStore filter → Store.BindAddresses (1 or N)  │
-│  QuotaCounter.Take → exhausted: defer row + move tenant backlog                │
+│  QuotaCounter.Take → exhausted: defer row + move tenant backlog (refund: D63) │
 │  TemplateRenderer.Render → Channel.Deliver(Delivery{IdemKey per address})      │
 │  Queue.Retry | Defer | Finish(domain.NewFinish(outcome)) — each one fenced     │
 │      → notification_deliveries (+ dead_letters, + next fallback channel)       │
@@ -230,7 +230,11 @@ type Receipt struct {
 	IdemKey        string
 	Applied        bool
 	InboxVisible   bool
-	Deliveries     []PlannedDelivery // what was planned on first apply; empty on replay
+	// ContentMismatch is true on a replay whose topic, title, body, data or payload are not the ones the key
+	// was accepted for: a producer is reusing a key, and what it sent will not be delivered (D68). It is not an
+	// error (NR-002).
+	ContentMismatch bool
+	Deliveries      []PlannedDelivery // what was planned on first apply; empty on replay
 }
 
 // Shard is a contention hint for claimers, NOT a correctness boundary (D11):
@@ -279,6 +283,7 @@ type Delivery struct {
 	Address        Address
 	Content        RenderedContent
 	Attempt        int
+	Essential      bool // the topic's, as the dispatcher read it: a channel adds no unsubscribe affordance (NR-015, D66)
 }
 
 // Outcome is what a channel reports.
@@ -330,6 +335,9 @@ type BroadcastRequest struct {
 type BroadcastReceipt struct {
 	BroadcastID string
 	Applied     bool // false ⇒ this broadcast key was already accepted
+	// ContentMismatch is true on a replay that asks for another audience, other recipients or another
+	// message than the key was accepted for (D68).
+	ContentMismatch bool
 }
 
 type CancelRequest struct {
@@ -443,11 +451,21 @@ type ChannelCapabilities struct {
 	NeedsAddress bool // false ⇒ addressed by the recipient identity alone (in_app)
 	RichContent  bool // consumes RenderedContent.Data (Slack blocks, push payload)
 	InboxBacked  bool // enabling this channel makes the notification visible in the inbox (D26)
+	// BodyFormat is what RenderedContent.Body is to the channel. The renderer escapes what the data
+	// carries for an HTML body (D60): a producer's data is often an end user's words.
+	BodyFormat BodyFormat
 
 	// Dedup is the strength of this channel's idempotency on Delivery.IdemKey (D32).
 	Dedup       DedupLevel
 	DedupWindow time.Duration // with DedupProvider: how long the provider remembers a key
 }
+
+type BodyFormat string
+
+const (
+	FormatText BodyFormat = ""     // the zero value: sent as it is
+	FormatHTML BodyFormat = "html" // escaped by the renderer, the no-template fallback included
+)
 
 type DedupLevel int
 
@@ -490,6 +508,8 @@ type Notifier interface {
 
 	// NotifyTx does the same inside a transaction the CALLER owns and commits (D28). The
 	// engine never commits or rolls it back. Returns ErrTxUnsupported from a remote Notifier.
+	// In a transaction stricter than READ COMMITTED, a key committed since its snapshot is a
+	// serialization failure (SQLSTATE 40001); the transaction run again gets the replay.
 	NotifyTx(ctx context.Context, tx Tx, n Notification) (Receipt, error)
 
 	// Broadcast records a durable broadcast and returns; expansion runs in the worker, a
@@ -527,9 +547,14 @@ type Inbox interface {
 
 // Admin is the operator and management surface.
 type Admin interface {
+	// Erase removes the recipient from every table that holds them, the inline lists of their tenant's
+	// broadcasts and the bus poison recorded under them included; the count per table is the reply (D35).
 	Erase(ctx context.Context, id Identity) (map[string]int, error)               // D35
 	ReplayDeadLetter(ctx context.Context, realm Realm, deadLetterID string) error // idempotent
 	SetTenantPreference(ctx context.Context, realm Realm, p TenantPreference) error
+	// SetTenantPreferences sets many together or none: all are checked before any is written, and a
+	// refused row is a *RowError naming the first.
+	SetTenantPreferences(ctx context.Context, realm Realm, ps []TenantPreference) error
 }
 
 // Webhook is one provider's callback endpoint, served at /webhooks/{channel}/{provider}
@@ -556,7 +581,9 @@ type Jobs interface {
 // Dispatcher drains the queue. Runs in the worker role.
 type Dispatcher interface {
 	// Run claims across every shard until ctx ends, adaptively: again at once after a
-	// full batch, backing off to Config.PollInterval when empty (D22).
+	// full batch, backing off to Config.PollInterval when empty (D22). When ctx ends it claims no more,
+	// and returns once the deliveries it has claimed are recorded: their sends are not cancelled by ctx,
+	// because cutting one off cannot take back what the provider may already have received.
 	Run(ctx context.Context) error
 	// Drain processes one batch from one shard — the unit Run repeats, exposed for tests.
 	Drain(ctx context.Context, shard Shard, max int) (processed int, err error)
@@ -642,6 +669,10 @@ type Maintenance interface {
 	// this database that pins vacuum (a snapshot or an assigned id), whether the role can see other roles'
 	// sessions, the WAL written, and the checkpoints taken. domain.AssessDatabase judges it (NR-037).
 	DatabaseConditions(ctx context.Context) (DatabaseConditions, error)
+	// QueueDepth is the deliveries waiting in the queue, per shard, for the gauge a backlog is watched by;
+	// a shard with none is absent. A read of its own, so a role that cannot read the queue still gets its
+	// database's conditions.
+	QueueDepth(ctx context.Context) (map[Shard]int64, error)
 }
 
 // Store is the persist and read path: implemented by adapters/driven/postgres (T015,
@@ -673,7 +704,9 @@ type Store interface {
 	// lease token is not the broadcast's or the broadcast is not pending. It refuses the whole page
 	// when an item is not keyed by BroadcastMemberKey(job.Request.IdemKey, its recipient), when an
 	// item is not for the broadcast's tenant, and when the page is not the last and nextCursor is
-	// empty, because an empty cursor is where a broadcast starts.
+	// empty, because an empty cursor is where a broadcast starts. An inline list is emptied by the commit
+	// of its last page, and an erasure that rewrites one takes its lease, so a page read from the list
+	// as it was commits nothing (D35).
 	CreateBroadcast(ctx context.Context, realm Realm, b BroadcastRequest) (BroadcastReceipt, error)
 	LeaseBroadcast(ctx context.Context, lease time.Duration) (*BroadcastJob, error)
 	CommitBroadcastPage(ctx context.Context, job BroadcastJob, page []PageItem, nextCursor string, done bool) error
@@ -701,9 +734,14 @@ type InboxStore interface {
 type PreferenceStore interface {
 	Resolve(ctx context.Context, id Identity, topic Topic, def TopicDef) ([]ResolvedPreference, error)
 	Schedule(ctx context.Context, id Identity) (DeliverySchedule, error)
+	// ResolveMany and ScheduleMany are Resolve and Schedule for each of ids, in the order
+	// given, read together: a page of a broadcast costs no round trip per recipient (D64).
+	ResolveMany(ctx context.Context, ids []Identity, topic Topic, def TopicDef) ([][]ResolvedPreference, error)
+	ScheduleMany(ctx context.Context, ids []Identity) ([]DeliverySchedule, error)
 	Set(ctx context.Context, id Identity, p []Preference) error
 	SetSchedule(ctx context.Context, id Identity, s DeliverySchedule) error
 	SetTenant(ctx context.Context, realm Realm, p TenantPreference) error
+	SetTenants(ctx context.Context, realm Realm, ps []TenantPreference) error // all of them, or none
 }
 
 // TopicRegistry holds topic defaults. In-code in library mode; notification_topics in
@@ -731,6 +769,7 @@ type RenderRequest struct {
 	Locale      string
 	Data        map[string]any
 	Digest      []Notification // members, for a digest
+	BodyFormat  BodyFormat     // the channel's (D60): an HTML body escapes what the data carries
 }
 
 type RenderedContent struct {
@@ -764,6 +803,10 @@ type SuppressionStore interface {
 type QuotaCounter interface {
 	Peek(ctx context.Context, k QuotaKey) (exhausted bool, resetAt time.Time, err error)
 	Take(ctx context.Context, k QuotaKey) (allowed bool, resetAt time.Time, err error)
+	// Refund gives back one unit an allowed Take counted, for an attempt that sent nothing
+	// (D63). resetAt is what that Take returned: a window that has ended is not credited.
+	// A zero resetAt is a Take that counted nothing.
+	Refund(ctx context.Context, k QuotaKey, resetAt time.Time) error
 }
 
 // QuotaPolicies reads what a budget says to do when it is spent: channel_quotas.on_exhausted,
@@ -794,8 +837,10 @@ type QuotaLimits interface {
 // in the store's transaction is what decides a key is new. nil ⇒ every Notify takes the
 // durable path, and stays correct. Keys are the durable guard's key space, hashed.
 type PreCheck interface {
-	Seen(ctx context.Context, key string) (notificationID string, ok bool, err error)
-	Remember(ctx context.Context, key, notificationID string, ttl time.Duration) error // after commit ONLY
+	// The entry is the engine's own, the notification's id and a fingerprint of its content (D68): what holds
+	// it keeps it as it is.
+	Seen(ctx context.Context, key string) (entry string, ok bool, err error)
+	Remember(ctx context.Context, key, entry string, ttl time.Duration) error // after commit ONLY
 	// Forget removes the entries under keys; a key it does not hold is not an error, and a fault in its store is
 	// reported to whoever watches it and is nil, as for Seen and Remember. Erase calls it, before it erases, with
 	// the entry for each of the recipient's idempotency keys (D51).
@@ -827,20 +872,30 @@ type IDSource interface{ New() string } // UUIDv7
 
 // Metrics counts what an operator alarms on (docs/operations.md): domain.MetricLeaseLost
 // ("notify.lease.lost", label channel) and domain.MetricDeadLetter ("notify.dlq.dead.count", labels
-// channel and reason). Labels are a small closed set, never a tenant or a recipient. nil ⇒ nothing is
-// counted.
+// channel and reason), domain.MetricDeliveries (labels channel and outcome: a terminal outcome or
+// "retry"), and the surfaces' request counts. Labels are a small closed set, never a tenant or a
+// recipient. nil ⇒ nothing is counted. In service mode notifyd serves them at /metrics on a listener of
+// its own (adapters/driven/metrics/prometheus): an alarm nothing exposes is silent.
 type Metrics interface {
 	Inc(name string, labels map[string]string)
 }
 
 // GaugeMetrics is the optional second half of Metrics, for the levels that are not counts: the maintenance
-// preflight sets domain.MetricDBOldestXminAge ("notify.db.oldest_xmin_age", seconds) and
-// domain.MetricDBCheckpointsRequested through it, and the partition check raises
+// preflight sets domain.MetricDBOldestXminAge ("notify.db.oldest_xmin_age", seconds),
+// domain.MetricDBCheckpointsRequested and domain.MetricQueueDepth (label shard) through it, and the partition check raises
 // domain.MetricPartitionMissing (labels table, month) and domain.MetricPartitionUnscoped (label partition)
 // through Inc. A Metrics that does not implement it is simply not given the levels.
 type GaugeMetrics interface {
 	Metrics
 	Gauge(name string, value float64, labels map[string]string)
+}
+
+// TimedMetrics is the optional part that holds durations, for a histogram: the dispatcher's claim
+// (domain.MetricClaimDuration) and each surface's request (domain.MetricHTTPDuration,
+// domain.MetricGRPCDuration). A Metrics that does not implement it observes nothing.
+type TimedMetrics interface {
+	Metrics
+	Observe(name string, took time.Duration, labels map[string]string)
 }
 
 // StepHook is called as the dispatcher reaches each of its nine steps, before the step's work. A test
@@ -856,7 +911,9 @@ type Waker interface{ Wake() }
 
 // WakeSource is the optional LISTEN end of D22: Listen returns a channel signalled after work was
 // committed elsewhere, coalesced, and closed when ctx ends or the connection is lost. It is a latency
-// optimisation: the dispatcher polls on if it fails. Used only with Config.ListenNotify.
+// optimisation: a dispatcher that cannot listen, or that loses the session, polls on and calls Listen
+// again with a wait that doubles up to 30 s, reporting each loss once (D22). Used only with
+// Config.ListenNotify.
 type WakeSource interface {
 	Listen(ctx context.Context) (<-chan struct{}, error)
 }
@@ -869,7 +926,11 @@ type WakeSource interface {
 The algorithm every `Dispatcher` implements. Each numbered step names the outcome it can record.
 
 1. **Claim** a batch from a shard (`Queue.Claim`). Attempts are counted here (D19). Each claim of the
-   batch is then handled on its own, concurrently, so `ClaimLease` need only exceed one send. A claim whose
+   batch is then handled on its own, concurrently, so `ClaimLease` need only exceed one send. Each claim's work, its
+   send included, runs under one deadline: `ClaimLease` less a fifth of it, at most thirty seconds less,
+   counted from before the claim; a send still running then is cancelled and recorded as a retry while the
+   lease is held (D59). A channel honours that context, and a failover chain gives each member an equal
+   share of the time left. A claim whose
    attempt count passes `MaxAttempts` is finished `max_attempts` at once, unsent: a delivery that kills its
    worker on every attempt never reaches step 8 (D42).
 2. **Expired?** `DeliverBefore` passed, or reached → `expired`.
@@ -883,7 +944,9 @@ The algorithm every `Dispatcher` implements. Each numbered step names the outcom
    (in-app) and there is nothing to suppress.
 5. **Quota.** `QuotaCounter.Take`. Exhausted → under `drop_non_essential` for a non-essential,
    non-critical topic, `dropped_quota`; otherwise defer this row to the reset and move the tenant's
-   due backlog on this channel with it (D24). Deferral returns the attempt.
+   due backlog on this channel with it (D24). Deferral returns the attempt. The unit is given back
+   (`QuotaCounter.Refund`) unless the send ends on the provider's answer: `Delivered`, `Suppressed` or
+   `Rejected`. A retry, an error, a failed render or a message with nothing to say spends nothing (D63).
 6. **Render** in the address's locale, falling back to the tenant default and `DefaultLocale`.
    `ErrNoTemplate` → the notification's fallback copy; no fallback → `rejected`.
 7. **Deliver** with `Delivery.IdemKey` (D25).
@@ -1004,7 +1067,6 @@ package email // adapters/driven/channel/email
 // suppression, which the dispatcher checks for every channel (D13).
 type Channel struct {
 	mailer Mailer
-	topics notify.TopicRegistry
 	links  UnsubscribeLinks // signs one-(realm, tenant, recipient, topic, channel) tokens
 	dedup  notify.DedupLevel // DedupProvider for Resend (24h); DedupNone for SMTP/SES
 }
@@ -1021,7 +1083,7 @@ func (c Channel) NormalizeAddress(v string) string { return normalizeEmail(v) } 
 
 func (c Channel) Deliver(ctx context.Context, d notify.Delivery) (notify.DeliveryResult, error) {
 	m := Mail{To: d.Address.Value, Subject: d.Content.Subject, HTML: d.Content.Body, IdemKey: d.IdemKey}
-	if def, _, _ := c.topics.Lookup(ctx, d.Identity.Realm, d.Topic); !def.Essential {
+	if !d.Essential {
 		link := c.links.For(d) // one pair, signed, >= 60 days
 		m.HTML += footer(link)
 		m.Headers = map[string]string{
@@ -1230,6 +1292,12 @@ product, needs to send from the same channels and templates. The producer-side c
 
 ## Service surface: gRPC (contract-locked)
 
+The listener also serves `grpc.health.v1`, which takes no producer credential and no realm (a balancer is no
+producer) and turns `NOT_SERVING` as a stop begins, so a balancer stops sending before connections are refused.
+A handler that panics is `INTERNAL` to its caller, told nothing of the panic, and the process serves on: grpc-go
+recovers none, and one request would end the dispatcher with it. A connection is bounded to 512 streams. Server
+reflection is not served.
+
 ```proto
 syntax = "proto3";
 package notify.v1;
@@ -1264,6 +1332,7 @@ message Receipt {
   bool applied = 2;
   repeated string channels = 3;
   bool inbox_visible = 4;
+  bool content_mismatch = 5;                   // a replay that says something else: none of it is delivered
 }
 message NotifyBatchRequest  { repeated Notification notifications = 1; }   // <= 500, each independent
 message NotifyBatchResponse { repeated Receipt receipts = 1; repeated string errors = 2; }
@@ -1280,7 +1349,7 @@ message BroadcastRequest {
   map<string, string> payload = 9;
   string idem_key = 10;                        // REQUIRED
 }
-message BroadcastReceipt { string broadcast_id = 1; bool applied = 2; }
+message BroadcastReceipt { string broadcast_id = 1; bool applied = 2; bool content_mismatch = 3; }
 
 message NotificationRef { Tenant tenant = 1; Recipient recipient = 2; string idem_key = 3; }
 message CancelReceipt   { bool matched = 1; int32 canceled = 2; int32 in_flight = 3; }
@@ -1352,6 +1421,11 @@ service Directory {
   rpc ResolveAudience (ResolveAudienceRequest) returns (ResolveAudienceResponse);
 }
 ```
+
+A registration is usable at once. A service replica keeps a topic's definition and a template's active version
+for up to ten seconds, so a **change** to one made through another replica reaches it within that
+([D66](../design-decisions.md#d66)); a topic or template that was not there is asked for again, never
+remembered as missing.
 
 Contract rules baked into the surface:
 
@@ -1491,7 +1565,7 @@ type Config struct {
 	RedisURL string // pre-check, live stream, quota counters
 
 	Shards       int           // 16. Changeable online (D11)
-	ClaimLease   time.Duration // 5m. Must exceed the slowest channel's send timeout
+	ClaimLease   time.Duration // 5m. A send is bounded to the lease less a fifth, at most 30s less (D59)
 	ClaimBatch   int           // 100
 	PollInterval time.Duration // 500ms: the idle ceiling on claim latency (D22)
 	ListenNotify bool          // false. Transactional NOTIFY wakeups; see D22 before enabling
@@ -1519,9 +1593,10 @@ func (c Config) WithDefaults() Config
 
 // Validate checks the EFFECTIVE config (defaults applied to a copy) and returns every
 // problem at once, as a *ConfigError that names each field at fault. It rejects: an empty or malformed Realm (library mode); empty
-// StoreDSN or RedisURL; Shards, ClaimBatch, MaxAttempts, DigestMax, UnreadCap or
-// MaxInlineRecipients < 1; ClaimLease or PollInterval <= 0; BackoffCeiling <
-// BackoffBase; IdempotencyWindow < 24h; PreCheckTTL > IdempotencyWindow.
+// StoreDSN or RedisURL; Shards, ClaimBatch, DispatchConcurrency, MaxAttempts, DigestMax, UnreadCap or
+// MaxInlineRecipients < 1; Shards > 32767; a duration <= 0; BackoffCeiling < BackoffBase or > IdempotencyWindow;
+// IdempotencyWindow < 24h; PreCheckTTL > IdempotencyWindow; RetentionWindow < 30d or < IdempotencyWindow;
+// DeliveryLogRetention or DeadLetterRetention < IdempotencyWindow (D67).
 func (c Config) Validate() error
 ```
 

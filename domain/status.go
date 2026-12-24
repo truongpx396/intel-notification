@@ -72,6 +72,9 @@ func (b BroadcastRequest) Validate(maxInline int) error {
 type BroadcastReceipt struct {
 	BroadcastID string
 	Applied     bool // false means this broadcast key was already accepted
+	// ContentMismatch is true on a replay that names another audience or another
+	// message than the key was accepted for: nothing of it will be sent (D68).
+	ContentMismatch bool
 }
 
 // BroadcastJob is a leased broadcast: the request, and where expansion resumes.

@@ -467,3 +467,25 @@ func TestNewSMTPRefusesWhatCannotWork(t *testing.T) {
 		})
 	}
 }
+
+// R-24. A relay that refuses the credential may quote the line it was sent, which holds the credential.
+// Its status is kept, for the dead letter, and its words are not.
+func TestSMTPAnAuthRefusalDoesNotRepeatWhatTheRelayEchoed(t *testing.T) {
+	t.Parallel()
+	const echoed = "AHVzZXIAaHVudGVyMg==" // base64 of \0user\0hunter2
+	srv := newSMTPServer(t, nil, nil)
+	srv.reply("AUTH", "535 5.7.8 rejected: AUTH PLAIN "+echoed)
+	mailer := newSMTP(t, srv, email.WithSMTPAuth(smtp.PlainAuth("", "user", "hunter2", "127.0.0.1")))
+
+	_, err := mailer.Send(t.Context(), sampleMail())
+	var se *email.SendError
+	if !errors.As(err, &se) || se.Kind != email.Transient {
+		t.Fatalf("Send = %v, want a transient *SendError", err)
+	}
+	if strings.Contains(err.Error(), echoed) || strings.Contains(err.Error(), "hunter2") {
+		t.Errorf("the error repeats the relay's echo of the credential: %v", err)
+	}
+	if !strings.Contains(err.Error(), "535") {
+		t.Errorf("the error %v does not carry the relay's status", err)
+	}
+}

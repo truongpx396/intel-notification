@@ -67,8 +67,38 @@ request's.
 The schema's tenant isolation is row-level security, and PostgreSQL does not apply it to a superuser or a role with
 `BYPASSRLS`, whatever `FORCE` says. A service connected as one would pass every test of the policies and hold none
 of the isolation, so `notifyd` refuses to start as one (`NOTIFY_ALLOW_PRIVILEGED_DB_ROLE` is for a throwaway
-development database). The compose stack builds the schema as the superuser and hands it to an application role,
-as the test kit does.
+development database).
+
+`FORCE` holds the table's owner to the policy, but an owner can also take it off: `ALTER TABLE … NO FORCE ROW
+LEVEL SECURITY`, `DROP POLICY`, `DROP TABLE`. So serve as a role that owns nothing
+([D65](../specs/001-notification-core/design-decisions.md#d65)):
+
+- **The owner** runs `notifyd migrate` and the partition maintenance (`NOTIFY_PG_OWNER_DSN`), and nothing else.
+- **The application role** (`NOTIFY_PG_DSN`) reads and writes what the owner creates, by the owner's default
+  privileges, and can change none of it. Plain `ENABLE ROW LEVEL SECURITY` applies to it.
+
+As a superuser, before the first `notifyd migrate`:
+
+```sql
+CREATE ROLE notify_owner LOGIN PASSWORD '…' NOSUPERUSER NOBYPASSRLS;
+CREATE ROLE notify_app   LOGIN PASSWORD '…' NOSUPERUSER NOBYPASSRLS;
+GRANT USAGE, CREATE ON SCHEMA public TO notify_owner;
+GRANT USAGE ON SCHEMA public TO notify_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE notify_owner IN SCHEMA public
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO notify_app;
+```
+
+A database that one role already owns is moved by running the same statements, keeping its owner as the owner,
+and then granting what exists: `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO
+notify_app`. Without `NOTIFY_PG_OWNER_DSN` the one role does everything, and the service warns that it owns the
+schema.
+
+A process given both connections holds both credentials. The split then stops what an injected statement can do
+over the serving connection, not what someone who has taken the process over can do. To keep the owner's
+credential off the request path altogether, run `NOTIFY_ROLE=api` without `NOTIFY_PG_OWNER_DSN` (an `api` process
+ignores it) and give it to the `worker` processes alone. `make verify-schema` asserts that a role with these
+grants can change nothing and reads only its scope; the compose stack ([`deploy/initdb`](../deploy/initdb)) sets
+the two roles up.
 
 ## Credentials of providers
 
@@ -134,8 +164,10 @@ complaint, suppresses an address for ever; a bounce that says less is a cooldown
 
 ## Personal data
 
-- **Erasure.** `Maintenance.Erase` removes a recipient from every table in one transaction and
-  records the erasure by hash ([D35](../specs/001-notification-core/design-decisions.md#d35)).
+- **Erasure.** `Maintenance.Erase` removes a recipient from every table in one transaction, the inline
+  lists of pending broadcasts and the poison recorded under them included, and records the erasure by hash
+  ([D35](../specs/001-notification-core/design-decisions.md#d35)). What it does not reach is the bus: the copy
+  of a poison message on the dead-letter subject stays for the stream's `MaxAge`, seven days.
 - **Suppressions** store the hash of the normalized address, never the address, and survive erasure — so
   honoring an erasure request never resumes mailing someone who complained. A hash is minimization, not
   anonymity: it is retained on the legitimate basis of honoring the objection.
@@ -165,5 +197,7 @@ table before it reaches a backup.
 - It does not audit reads of the inbox. It records what was sent and delivered, not who looked.
 - It does not authenticate recipients itself. That is the host's session layer, or the host-signed token
   in service mode.
-- It does not sanitize bodies. Channels escape content for their medium; the engine stores data verbatim
-  and templates render it.
+- It does not sanitize bodies. The engine stores data verbatim; a channel declares what its body is, and for an
+  HTML body (email) the renderer escapes what the data carries with Go's `html/template`, and escapes the
+  no-template fallback copy ([D60](../specs/001-notification-core/design-decisions.md#d60)). A template author is
+  trusted with markup: what is escaped is the data, not the template.

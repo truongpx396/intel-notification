@@ -89,12 +89,9 @@ func NewPlanner(cfg notify.Config, d Deps) (*Planner, error) {
 // and the inbox shows a scheduled notification from its send time, whatever quiet
 // hours do to the deliveries.
 func (p *Planner) Plan(ctx context.Context, id domain.Identity, n domain.Notification) (Planned, error) {
-	def, ok, err := p.topics.Lookup(ctx, id.Realm, n.Topic)
+	def, err := p.topic(ctx, id.Realm, n.Topic)
 	if err != nil {
-		return Planned{}, fmt.Errorf("plan: look up topic %q: %w", n.Topic, err)
-	}
-	if !ok {
-		return Planned{}, fmt.Errorf("plan: %w: %q", domain.ErrUnknownTopic, n.Topic)
+		return Planned{}, err
 	}
 	resolved, err := p.prefs.Resolve(ctx, id, n.Topic, def)
 	if err != nil {
@@ -104,6 +101,58 @@ func (p *Planner) Plan(ctx context.Context, id domain.Identity, n domain.Notific
 	if err != nil {
 		return Planned{}, fmt.Errorf("plan: read the delivery schedule: %w", err)
 	}
+	return p.decide(ctx, p.quota, id, n, def, resolved, schedule), nil
+}
+
+// planPage plans the notifications of one page of a broadcast, each as Plan would. They share a
+// realm and a topic, so the topic is looked up once, the recipients' preferences and schedules are
+// read together, and each channel's budget is asked about once: a page costs as many reads as one
+// notification does, whatever it holds. ids and ns are parallel.
+func (p *Planner) planPage(ctx context.Context, realm domain.Realm, topic domain.Topic,
+	ids []domain.Identity, ns []domain.Notification) ([]Planned, error) {
+
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	def, err := p.topic(ctx, realm, topic)
+	if err != nil {
+		return nil, err
+	}
+	resolved, err := p.prefs.ResolveMany(ctx, ids, topic, def)
+	if err != nil {
+		return nil, fmt.Errorf("plan: resolve preferences for %q: %w", topic, err)
+	}
+	schedules, err := p.prefs.ScheduleMany(ctx, ids)
+	if err != nil {
+		return nil, fmt.Errorf("plan: read the delivery schedules: %w", err)
+	}
+	if len(resolved) != len(ids) || len(schedules) != len(ids) {
+		return nil, fmt.Errorf("plan: the preference store answered %d preference sets and %d schedules for %d recipients",
+			len(resolved), len(schedules), len(ids))
+	}
+	budget := newPageBudgets(p.quota)
+	planned := make([]Planned, len(ids))
+	for i, id := range ids {
+		planned[i] = p.decide(ctx, budget, id, ns[i], def, resolved[i], schedules[i])
+	}
+	return planned, nil
+}
+
+func (p *Planner) topic(ctx context.Context, realm domain.Realm, topic domain.Topic) (domain.TopicDef, error) {
+	def, ok, err := p.topics.Lookup(ctx, realm, topic)
+	if err != nil {
+		return domain.TopicDef{}, fmt.Errorf("plan: look up topic %q: %w", topic, err)
+	}
+	if !ok {
+		return domain.TopicDef{}, fmt.Errorf("plan: %w: %q", domain.ErrUnknownTopic, topic)
+	}
+	return def, nil
+}
+
+// decide is the planning itself, from what has been read.
+func (p *Planner) decide(ctx context.Context, budget budgets, id domain.Identity, n domain.Notification,
+	def domain.TopicDef, resolved []domain.ResolvedPreference, schedule domain.DeliverySchedule) Planned {
+
 	if schedule.Validate() != nil {
 		schedule = domain.DeliverySchedule{}
 	}
@@ -145,13 +194,13 @@ func (p *Planner) Plan(ctx context.Context, id domain.Identity, n domain.Notific
 			plan.Deliveries = append(plan.Deliveries, domain.PlannedDelivery{Channel: ch, Mode: domain.PlanDigest})
 			continue
 		}
-		plan.Deliveries = append(plan.Deliveries, p.planChannel(ctx, id, def, n, schedule, ch, chain, sendAt, scheduled))
+		plan.Deliveries = append(plan.Deliveries, p.planChannel(ctx, budget, id, def, n, schedule, ch, chain, sendAt, scheduled))
 	}
-	return Planned{Notification: n, Plan: plan}, nil
+	return Planned{Notification: n, Plan: plan}
 }
 
 // planChannel plans one fanned-out, undigested delivery.
-func (p *Planner) planChannel(ctx context.Context, id domain.Identity, def domain.TopicDef, n domain.Notification,
+func (p *Planner) planChannel(ctx context.Context, budget budgets, id domain.Identity, def domain.TopicDef, n domain.Notification,
 	schedule domain.DeliverySchedule, ch domain.ChannelKind, chain []domain.ChannelKind, sendAt time.Time, scheduled bool) domain.PlannedDelivery {
 
 	due, reason := sendAt, ""
@@ -160,8 +209,8 @@ func (p *Planner) planChannel(ctx context.Context, id domain.Identity, def domai
 	}
 
 	key := domain.QuotaKey{Realm: id.Realm, Tenant: id.Tenant, Channel: ch}
-	if exhausted, resetAt := p.quota.peek(ctx, key); exhausted && resetAt.After(sendAt) {
-		if p.quota.drops(ctx, key, def, n.Priority) {
+	if exhausted, resetAt := budget.peek(ctx, key); exhausted && resetAt.After(sendAt) {
+		if budget.drops(ctx, key, def, n.Priority) {
 			return domain.PlannedDelivery{Channel: ch, Mode: domain.PlanDropped, Reason: reasonQuota}
 		}
 		due, reason = resetAt, reasonQuota

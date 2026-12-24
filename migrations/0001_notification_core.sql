@@ -33,8 +33,8 @@ BEGIN;
 -- calls this for each new partition; `make verify-schema` fails if any
 -- recipient-scoped relation lacks it.
 --
--- FORCE, because the worker connects as the table owner, and an owner bypasses
--- its own policy unless forced. No WITH CHECK clause: the USING expression
+-- FORCE, because an owner bypasses its own policy unless forced, and a deployment
+-- with one role serves as the owner (D65). No WITH CHECK clause: the USING expression
 -- doubles as one, so an INSERT or UPDATE can only write inside the scope.
 -- ---------------------------------------------------------------------------
 CREATE FUNCTION notify_apply_recipient_scope(p_table regclass) RETURNS void
@@ -281,6 +281,11 @@ CREATE UNIQUE INDEX notification_outbox_one_per_digest_address
 -- row in this table is pending, so the index needs no partial predicate.
 CREATE INDEX notification_outbox_claim_idx
     ON notification_outbox (shard, next_attempt_at);
+-- The critical rows of a shard, which a claim takes first (D69). Partial: a row of
+-- any other priority is not in it, and no claim writes its columns, so an update
+-- stays HOT (D19).
+CREATE INDEX notification_outbox_urgent_idx
+    ON notification_outbox (shard, next_attempt_at) WHERE priority = 'critical';
 
 -- Bulk deferral of one tenant's channel backlog when its quota is spent (D24).
 CREATE INDEX notification_outbox_tenant_idx
@@ -376,6 +381,8 @@ CREATE TABLE notification_broadcasts (
                                 CHECK (status IN ('pending', 'completed', 'canceled')),
     lease_token     uuid,
     lease_expires_at timestamptz,
+    -- When the job last took a turn: a lease takes the one that has waited longest (D64).
+    last_leased_at  timestamptz,
     created_at      timestamptz NOT NULL DEFAULT now(),
     completed_at    timestamptz,
     PRIMARY KEY (realm, tenant_kind, tenant_id, idem_key),
@@ -383,7 +390,7 @@ CREATE TABLE notification_broadcasts (
 );
 
 CREATE INDEX notification_broadcasts_pending_idx
-    ON notification_broadcasts (created_at) WHERE status = 'pending';
+    ON notification_broadcasts (last_leased_at NULLS FIRST, created_at) WHERE status = 'pending';
 
 -- ---------------------------------------------------------------------------
 -- notification_preferences — one row per (recipient, topic, channel).

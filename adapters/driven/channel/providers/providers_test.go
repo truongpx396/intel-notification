@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -465,5 +466,102 @@ func TestAFactoryThatPanicsMakesItsProviderUnavailableAndNothingElse(t *testing.
 	}
 	if s := statuses["fine"]; !s.Available {
 		t.Fatalf("report of the other provider = %+v, want it available", s)
+	}
+}
+
+// closingChannel is a channel that says when it was closed.
+type closingChannel struct {
+	ports.Channel
+	spec   providers.Spec
+	closed atomic.Int64
+}
+
+func (c *closingChannel) Close() error { c.closed.Add(1); return nil }
+
+// R-12. A reload builds only what changed: the same row and the same credential are the same channel, with
+// its connections, and a channel nothing uses any more is closed.
+func TestAReloadBuildsOnlyWhatChangedAndClosesWhatItDropped(t *testing.T) {
+	t.Parallel()
+	var (
+		mu    sync.Mutex
+		built []*closingChannel
+	)
+	latest := func(provider string) *closingChannel {
+		mu.Lock()
+		defer mu.Unlock()
+		for i := len(built) - 1; i >= 0; i-- {
+			if built[i].spec.Provider == provider {
+				return built[i]
+			}
+		}
+		t.Fatalf("%s was never built", provider)
+		return nil
+	}
+	count := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(built)
+	}
+	factory := func(s providers.Spec) (ports.Channel, error) {
+		c := &closingChannel{Channel: notifytest.NewScripted(s.Channel, emailCaps), spec: s}
+		mu.Lock()
+		built = append(built, c)
+		mu.Unlock()
+		return c, nil
+	}
+	a := row("alpha", domain.Tenant{}, "email", "alpha-mail", 0, "env:A")
+	b := row("alpha", domain.Tenant{}, "email", "beta-mail", 1, "env:B")
+	store := &fakeStore{rows: []domain.ChannelProvider{a, b}}
+	secrets := fakeSecrets{"env:A": "one", "env:B": "two"}
+	mgr := providers.NewManager(store, secrets, map[string]providers.Factory{"alpha-mail": factory, "beta-mail": factory})
+	reload := func() {
+		t.Helper()
+		if err := mgr.Reload(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reload()
+	reload()
+	if count() != 2 {
+		t.Fatalf("%d channels built over two reloads of two unchanged rows, want 2", count())
+	}
+	first, second := latest("alpha-mail"), latest("beta-mail")
+
+	// The order of a chain is not part of a channel.
+	a.Priority, b.Priority = 1, 0
+	store.set([]domain.ChannelProvider{a, b}, nil)
+	reload()
+	if count() != 2 {
+		t.Fatalf("a changed priority built %d channels, want none built", count()-2)
+	}
+
+	a.Config = map[string]any{"from": "other@x.test"}
+	store.set([]domain.ChannelProvider{a, b}, nil)
+	reload()
+	if count() != 3 || first.closed.Load() != 1 || second.closed.Load() != 0 {
+		t.Fatalf("a changed config: %d built, the old one closed %d times and the other %d, want 3, 1 and 0",
+			count(), first.closed.Load(), second.closed.Load())
+	}
+
+	secrets["env:B"] = "rotated" // the same reference, a new credential
+	reload()
+	if count() != 4 || second.closed.Load() != 1 || latest("beta-mail").spec.Secret != "rotated" {
+		t.Fatalf("a rotated credential: %d built, the old one closed %d times, want 4 and 1", count(), second.closed.Load())
+	}
+
+	third, fourth := latest("alpha-mail"), latest("beta-mail")
+	store.set([]domain.ChannelProvider{b}, nil)
+	reload()
+	if count() != 4 || third.closed.Load() != 1 || fourth.closed.Load() != 0 {
+		t.Fatalf("a removed row: %d built, closed %d and %d, want 4, 1 and 0", count(), third.closed.Load(), fourth.closed.Load())
+	}
+
+	// A read that fails closes nothing.
+	store.set(nil, errors.New("down"))
+	if err := mgr.Reload(t.Context()); err == nil {
+		t.Fatal("want the error")
+	}
+	if fourth.closed.Load() != 0 {
+		t.Error("a failed read closed a channel in use")
 	}
 }

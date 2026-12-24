@@ -20,7 +20,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/truongpx396/intel-notification/adapters/driving/auth"
@@ -43,6 +45,10 @@ type OperatorFunc func(*http.Request) (domain.Realm, error)
 type Check struct {
 	Name string
 	Run  func(context.Context) error
+	// Degrades says the surface serves without what the check asks about, so its failure is reported and
+	// named in /readyz's answer and never takes the replica out of service (constitution VII: a fast path
+	// never holds correctness). It is given half a second.
+	Degrades bool
 }
 
 // Deps is what the surface is built from. Inbox and Identify are required; every route whose
@@ -76,6 +82,34 @@ func WithErrorHandler(h func(error)) Option { return func(s *server) { s.onError
 // WithPreferencesURL is where an expired unsubscribe link sends a recipient: the host's settings page.
 func WithPreferencesURL(url string) Option { return func(s *server) { s.prefsURL = url } }
 
+// WithMetrics counts each request on m and times it, under its route, method and code
+// (domain.MetricHTTPRequests, domain.MetricHTTPDuration).
+func WithMetrics(m ports.Metrics) Option { return func(s *server) { s.metrics = m } }
+
+// WithAccessLog writes one line per request to log: its id, method, route pattern, status, duration and
+// the realm it acted in. Never its path or query, which hold ids and, on the stream, a token. A health
+// probe is logged at debug.
+func WithAccessLog(log *slog.Logger) Option { return func(s *server) { s.accessLog = log } }
+
+// WithStreamLimits bounds the live streams this process holds at once, in all and for one recipient: a
+// stream keeps a connection for as long as its client likes. Past a recipient's own the answer is 429, and
+// past the process's 503, both with Retry-After. A limit that is not positive keeps its default, 10,000 in
+// all and 5 for a recipient.
+func WithStreamLimits(total, perRecipient int) Option {
+	return func(s *server) {
+		if total > 0 {
+			s.limits.total = total
+		}
+		if perRecipient > 0 {
+			s.limits.perRecipient = perRecipient
+		}
+	}
+}
+
+// WithStreamsUntil ends every live stream once ctx ends, so a server shutting down is not held open by them;
+// a client reconnects, to another replica. Nothing else is cancelled: ordinary requests finish.
+func WithStreamsUntil(ctx context.Context) Option { return func(s *server) { s.streams = ctx.Done() } }
+
 // WithHeartbeat is how often an idle stream sends a comment, so a proxy that closes silent connections
 // does not close it. The default is 25 seconds.
 func WithHeartbeat(d time.Duration) Option { return func(s *server) { s.heartbeat = d } }
@@ -85,6 +119,13 @@ type server struct {
 	onError   func(error)
 	prefsURL  string
 	heartbeat time.Duration
+	accessLog *slog.Logger    // nil: nothing is logged
+	metrics   ports.Metrics   // nil: nothing is counted
+	streams   <-chan struct{} // closed when live streams are to end; nil: never
+	limits    streamLimits
+
+	depsMu sync.Mutex
+	down   map[string]bool // dependencies that only degrade, and whether they failed their last probe
 }
 
 const (
@@ -93,6 +134,12 @@ const (
 	readyTimeout    = 3 * time.Second
 	defaultBeat     = 25 * time.Second
 	defaultPrefsURL = "/"
+)
+
+// The live streams a process holds at once unless WithStreamLimits says otherwise.
+const (
+	DefaultMaxStreams             = 10_000
+	DefaultMaxStreamsPerRecipient = 5
 )
 
 // New returns the surface. It names every dependency it needs and is not given.
@@ -115,7 +162,8 @@ func New(d Deps, opts ...Option) (http.Handler, error) {
 	if len(missing) > 0 {
 		return nil, fmt.Errorf("httpapi: needs Deps.%v", missing)
 	}
-	s := &server{d: d, onError: func(error) {}, prefsURL: defaultPrefsURL, heartbeat: defaultBeat}
+	s := &server{d: d, onError: func(error) {}, prefsURL: defaultPrefsURL, heartbeat: defaultBeat,
+		limits: streamLimits{total: DefaultMaxStreams, perRecipient: DefaultMaxStreamsPerRecipient}}
 	for _, o := range opts {
 		o(s)
 	}
@@ -153,7 +201,7 @@ func New(d Deps, opts ...Option) (http.Handler, error) {
 	}
 	mux.HandleFunc("GET /healthz", s.healthz)
 	mux.HandleFunc("GET /readyz", s.readyz)
-	return mux, nil
+	return s.observe(mux), nil
 }
 
 // recipient runs h as the session's identity, or answers 401 with an empty body. The identity is what
@@ -174,6 +222,7 @@ func (s *server) identify(w http.ResponseWriter, r *http.Request) (domain.Identi
 		unauthorized(w)
 		return domain.Identity{}, false
 	}
+	noteRealm(r.Context(), id.Realm)
 	return id, true
 }
 
@@ -184,6 +233,7 @@ func (s *server) operator(h func(http.ResponseWriter, *http.Request, domain.Real
 			unauthorized(w)
 			return
 		}
+		noteRealm(r.Context(), realm)
 		// The realm travels with the call, as a gRPC call's does, so a service of several realms routes to
 		// the engine of the realm this credential administers and to no other.
 		h(w, r.WithContext(auth.WithRealm(r.Context(), realm)), realm)
@@ -255,10 +305,10 @@ func (s *server) fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "this dead letter holds no delivery to replay: the producer must resend it")
 	case isRefusal(err):
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
-	case errors.Is(err, context.Canceled):
-		w.WriteHeader(http.StatusServiceUnavailable) // the caller is gone; nobody reads this
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		w.WriteHeader(http.StatusServiceUnavailable) // the caller is gone or out of time; nobody reads this
 	default:
-		s.onError(err)
+		s.onError(fmt.Errorf("request %s: %w", w.Header().Get(requestIDHeader), err))
 		writeError(w, http.StatusInternalServerError, "internal error")
 	}
 }

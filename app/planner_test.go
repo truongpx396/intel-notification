@@ -601,6 +601,8 @@ func (failingQuota) Take(context.Context, domain.QuotaKey) (bool, time.Time, err
 	return false, time.Time{}, errPort
 }
 
+func (failingQuota) Refund(context.Context, domain.QuotaKey, time.Time) error { return errPort }
+
 type failingPolicy struct{}
 
 func (failingPolicy) Policy(context.Context, domain.QuotaKey) (domain.QuotaPolicy, error) {
@@ -625,6 +627,20 @@ func (p failingPrefs) Resolve(ctx context.Context, id domain.Identity, t domain.
 		return nil, errPort
 	}
 	return p.PreferenceStore.Resolve(ctx, id, t, def)
+}
+
+func (p failingPrefs) ResolveMany(ctx context.Context, ids []domain.Identity, t domain.Topic, def domain.TopicDef) ([][]domain.ResolvedPreference, error) {
+	if p.resolve {
+		return nil, errPort
+	}
+	return p.PreferenceStore.ResolveMany(ctx, ids, t, def)
+}
+
+func (p failingPrefs) ScheduleMany(ctx context.Context, ids []domain.Identity) ([]domain.DeliverySchedule, error) {
+	if p.schedule {
+		return nil, errPort
+	}
+	return p.PreferenceStore.ScheduleMany(ctx, ids)
 }
 
 func (p failingPrefs) Schedule(ctx context.Context, id domain.Identity) (domain.DeliverySchedule, error) {

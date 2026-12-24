@@ -311,3 +311,29 @@ func TestNewCatalogNamesEveryPortItNeeds(t *testing.T) {
 }
 
 var _ ports.Catalog = (*app.Catalog)(nil)
+
+// R-01: a template for a channel whose body is HTML is checked as HTML when it is saved, so a body that
+// cannot be escaped is refused at the call that stored it and writes nothing.
+func TestCatalogRefusesAnHTMLTemplateThatCannotBeEscaped(t *testing.T) {
+	t.Parallel()
+	probe := notifytest.NewProbe()
+	w := &writes{}
+	cat, err := app.NewCatalog(app.Deps{
+		Channels:       notifytest.NewRegistry(notifytest.NewChannel("email", domain.ChannelCapabilities{BodyFormat: domain.FormatHTML}, probe)),
+		TopicWriter:    recordingTopics{notifytest.NewTopics(), w},
+		TemplateWriter: recordingTemplates{notifytest.NewTemplates("en"), w},
+		AddressWriter:  recordingAddresses{notifytest.NewAddressBook(), w},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = cat.PutTemplate(t.Context(), catRealm, domain.Template{Ref: "r", Channel: "email", Locale: "en", Body: `<a href="{{.url}}`})
+	if !errors.Is(err, domain.ErrInvalidTemplate) {
+		t.Fatalf("PutTemplate = %v, want the body refused", err)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.templates != 0 {
+		t.Errorf("%d writes, want none", w.templates)
+	}
+}

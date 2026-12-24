@@ -66,15 +66,15 @@ func TestPreCheckKeepsEachWriteWithItsInstant(t *testing.T) {
 	}
 
 	want := []PreCheckWrite{
-		{Key: "k1", NotificationID: "n1", TTL: time.Hour, At: t0},
-		{Key: "k2", NotificationID: "n2", TTL: 2 * time.Hour, At: t0.Add(time.Minute)},
+		{Key: "k1", Entry: "n1", TTL: time.Hour, At: t0},
+		{Key: "k2", Entry: "n2", TTL: 2 * time.Hour, At: t0.Add(time.Minute)},
 	}
 	got := p.Writes()
 	if len(got) != len(want) {
 		t.Fatalf("Writes = %+v, want %+v", got, want)
 	}
 	for i := range want {
-		if got[i].Key != want[i].Key || got[i].NotificationID != want[i].NotificationID ||
+		if got[i].Key != want[i].Key || got[i].Entry != want[i].Entry ||
 			got[i].TTL != want[i].TTL || !got[i].At.Equal(want[i].At) {
 			t.Fatalf("write %d = %+v, want %+v", i, got[i], want[i])
 		}

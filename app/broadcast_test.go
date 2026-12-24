@@ -847,3 +847,23 @@ func TestNewBroadcastExpanderRefusesWhatCouldNotWork(t *testing.T) {
 		t.Errorf("NewBroadcastExpander with no resolver = %v, want it built: it expands inline lists", err)
 	}
 }
+
+// D35. An erasure can empty an inline list that is still pending. It is a list all the same,
+// with nobody left in it: the broadcast completes, and no resolver is asked.
+func TestAnInlineListThatErasureEmptiedCompletes(t *testing.T) {
+	t.Parallel()
+	f := newBcastFx(t)
+	f.audience = resolverFunc(func(string) ([]domain.Recipient, string, error) {
+		t.Error("the resolver was asked for a broadcast that names no audience")
+		return nil, "", nil
+	})
+	f.pend("b-1", request(), "")
+
+	pages, err := f.expander().Expand(t.Context())
+	if err != nil || pages != 1 {
+		t.Fatalf("Expand = %d, %v, want one page committed", pages, err)
+	}
+	if got := f.store.commits[0]; len(got.page) != 0 || !got.done {
+		t.Errorf("committed %d items, done = %v, want an empty last page", len(got.page), got.done)
+	}
+}

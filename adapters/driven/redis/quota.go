@@ -45,6 +45,18 @@ if d == 1 then redis.call('EXPIRE', KEYS[2], ARGV[4]) end
 return {1, h, d}
 `)
 
+// refundScript gives one unit back to the hour and to the day it was taken from, each
+// only while it has one to give: a counter that has expired, or that Redis lost, is not
+// created again below zero. DECR leaves the key's expiry as it is.
+var refundScript = goredis.NewScript(`
+for i = 1, 2 do
+  if tonumber(redis.call('GET', KEYS[i]) or '0') > 0 then
+    redis.call('DECR', KEYS[i])
+  end
+end
+return 1
+`)
+
 // Quota is the Redis ports.QuotaCounter (D5, D24): the hot count of how much of a
 // (realm, tenant, channel) budget is spent, in the current UTC hour and the current UTC
 // day. The ceilings are not its own; it reads them from a ports.QuotaLimits, the table
@@ -104,13 +116,9 @@ func WithQuotaErrorHandler(f func(op string, err error)) QuotaOption {
 	}
 }
 
-type systemClock struct{}
-
-func (systemClock) Now() time.Time { return time.Now() }
-
 // NewQuota returns a counter over rdb that reads its ceilings from limits.
 func NewQuota(rdb goredis.Cmdable, limits ports.QuotaLimits, opts ...QuotaOption) *Quota {
-	q := &Quota{rdb: rdb, src: limits, clock: systemClock{}, ttl: defaultLimitsTTL,
+	q := &Quota{rdb: rdb, src: limits, clock: ports.SystemClock{}, ttl: defaultLimitsTTL,
 		onError: func(string, error) {}, cache: map[domain.QuotaKey]cachedLimits{}}
 	for _, opt := range opts {
 		opt(q)
@@ -199,6 +207,20 @@ func (q *Quota) Take(ctx context.Context, k domain.QuotaKey) (bool, time.Time, e
 	}
 	_, resetAt := limits.Status(now, int(res[1]), int(res[2]))
 	return false, resetAt, nil
+}
+
+// Refund implements ports.QuotaCounter. An allowed Take reports the end of the hour it
+// counted in, so the instant before it names both windows, whatever the clock says now.
+func (q *Quota) Refund(ctx context.Context, k domain.QuotaKey, resetAt time.Time) error {
+	if resetAt.IsZero() {
+		return nil
+	}
+	at := resetAt.Add(-time.Nanosecond)
+	keys := []string{domain.QuotaCounterKey(k, domain.QuotaHour, at), domain.QuotaCounterKey(k, domain.QuotaDay, at)}
+	if err := refundScript.Run(ctx, q.rdb, keys).Err(); err != nil {
+		return fmt.Errorf("refund to the quota of %s on %s: %w", k.Tenant.ID, k.Channel, err)
+	}
+	return nil
 }
 
 // ttlSeconds is how long a window's counter lives for, from now: the rest of the window

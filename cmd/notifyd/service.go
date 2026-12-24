@@ -9,7 +9,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/smtp"
 	"os"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -21,12 +24,16 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
 	notify "github.com/truongpx396/intel-notification"
+	"github.com/truongpx396/intel-notification/adapters/driven/cache"
 	"github.com/truongpx396/intel-notification/adapters/driven/channel/email"
 	"github.com/truongpx396/intel-notification/adapters/driven/channel/inapp"
 	"github.com/truongpx396/intel-notification/adapters/driven/channel/providers"
 	"github.com/truongpx396/intel-notification/adapters/driven/channel/webhook"
+	"github.com/truongpx396/intel-notification/adapters/driven/metrics/prometheus"
 	"github.com/truongpx396/intel-notification/adapters/driven/postgres"
 	"github.com/truongpx396/intel-notification/adapters/driven/redis"
 	"github.com/truongpx396/intel-notification/adapters/driven/secrets"
@@ -35,8 +42,10 @@ import (
 	"github.com/truongpx396/intel-notification/adapters/driving/grpcserver"
 	"github.com/truongpx396/intel-notification/adapters/driving/httpapi"
 	"github.com/truongpx396/intel-notification/adapters/driving/natsingest"
+	"github.com/truongpx396/intel-notification/adapters/driving/route"
 	"github.com/truongpx396/intel-notification/app"
 	"github.com/truongpx396/intel-notification/domain"
+	"github.com/truongpx396/intel-notification/migrations"
 	"github.com/truongpx396/intel-notification/ports"
 )
 
@@ -48,13 +57,18 @@ type Service struct {
 	pool *pgxpool.Pool
 	rdb  *goredis.Client
 
-	httpSrv  *http.Server
-	httpLn   net.Listener
-	grpcSrv  *grpc.Server
-	grpcLn   net.Listener
-	loops    []namedLoop
-	closers  []func()
-	closeOne sync.Once
+	httpSrv *http.Server
+	httpLn  net.Listener
+	grpcSrv *grpc.Server
+	health  *health.Server
+	grpcLn  net.Listener
+	// metricsSrv serves /metrics apart from the surfaces, so what a scraper reads is never reachable
+	// where a recipient is.
+	metricsSrv *http.Server
+	metricsLn  net.Listener
+	loops      []namedLoop
+	closers    []func()
+	closeOne   sync.Once
 }
 
 type namedLoop struct {
@@ -62,9 +76,13 @@ type namedLoop struct {
 	run  func(context.Context) error
 }
 
-type systemClock struct{}
-
-func (systemClock) Now() time.Time { return time.Now() }
+// MetricsAddr is where /metrics is served, once Build has returned; empty when it is off.
+func (s *Service) MetricsAddr() string {
+	if s.metricsLn == nil {
+		return ""
+	}
+	return s.metricsLn.Addr().String()
+}
 
 // HTTPAddr is where the REST surface listens, once Build has returned; empty for a role with none.
 func (s *Service) HTTPAddr() string {
@@ -105,8 +123,15 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (*Service, error) 
 	if err := pool.Ping(ctx); err != nil {
 		return nil, fmt.Errorf("no answer from PostgreSQL: %w", err)
 	}
-	if err := s.checkRole(ctx); err != nil {
+	role, err := s.checkRole(ctx, pool, "NOTIFY_PG_DSN")
+	if err != nil {
 		return nil, err
+	}
+	if err := s.checkSchema(ctx); err != nil {
+		return nil, err
+	}
+	if role.mayOwn && !role.privileged {
+		log.Warn("the database role owns the schema, or may become the role that does: it can switch row-level security off. Serve as a role that only reads and writes, and give NOTIFY_PG_OWNER_DSN for the partitions (docs/security.md)", "role", role.name)
 	}
 	redisOpt, err := goredis.ParseURL(cfg.Engine.RedisURL)
 	if err != nil {
@@ -119,16 +144,26 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (*Service, error) 
 	}
 
 	engine := cfg.Engine.WithDefaults()
-	pgOpts := []postgres.Option{postgres.WithDefaultLocale(engine.DefaultLocale)}
+	pgOpts := []postgres.Option{postgres.WithDefaultLocale(engine.DefaultLocale), postgres.WithTemplateTTL(catalogTTL)}
 	if engine.ListenNotify {
 		pgOpts = append(pgOpts, postgres.WithNotify())
 	}
+	// Only the maintenance makes and drops partitions, and a process without it never holds the owner.
+	if cfg.OwnerDSN != "" && cfg.Role != "api" {
+		owner, err := s.ownerPool(ctx)
+		if err != nil {
+			return nil, err
+		}
+		pgOpts = append(pgOpts, postgres.WithOwnerPool(owner))
+	}
 	pg := postgres.NewAll(pool, pgOpts...)
-	var clock ports.Clock = systemClock{}
+	topics := cache.NewTopics(pg.Topics, pg.Topics, catalogTTL)
+	var clock ports.Clock = ports.SystemClock{}
 	fault := func(what string) func(error) {
 		return func(err error) { log.Error(what, "error", err.Error()) }
 	}
 	stream := redis.NewStream(s.rdb)
+	s.closers = append(s.closers, func() { _ = stream.Close() }) // before the client: closers run last first
 	precheck := redis.NewPreCheck(s.rdb, redis.WithMaxTTL(engine.PreCheckTTL),
 		redis.WithErrorHandler(func(op string, err error) { log.Warn("pre-check", "op", op, "error", err.Error()) }))
 	quota := redis.NewQuota(s.rdb, pg.Quotas,
@@ -140,7 +175,7 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (*Service, error) 
 	if err != nil {
 		return nil, err
 	}
-	mgr := providers.NewManager(pg.Providers, resolver, providerFactories(pg.Topics, links))
+	mgr := providers.NewManager(pg.Providers, resolver, providerFactories(links))
 	mgr.Register(inapp.New(stream))
 	if err := mgr.Reload(ctx); err != nil {
 		return nil, err
@@ -180,31 +215,42 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (*Service, error) 
 		audience = grpcclient.NewDirectory(conns)
 	}
 
+	// -- what is counted, and where a scraper reads it
+	var metrics ports.Metrics // nil: NOTIFY_METRICS_ADDR is off, and nothing is counted
+	if cfg.MetricsAddr != "" {
+		series := prometheus.New()
+		metrics = series
+		series.Gauge(domain.MetricBuildInfo, 1, map[string]string{domain.LabelVersion: version(), domain.LabelGoVersion: runtime.Version()})
+		if err := s.serveMetrics(ctx, series.Handler()); err != nil {
+			return nil, err
+		}
+	}
+
 	// -- the workers
 	var waker ports.Waker
 	if cfg.Role != "api" {
 		dispatcher, err := app.NewDispatcher(engine, app.Deps{
-			Channels: channels, Topics: pg.Topics, Renderer: pg.Templates, Addresses: pg.Addresses,
+			Channels: channels, Topics: topics, Renderer: pg.Templates, Addresses: pg.Addresses,
 			Store: pg.Store, Queue: pg.Queue, Suppressions: pg.Suppressions, Quotas: quota, QuotaPolicies: pg.Quotas,
-			Clock: clock, Listener: s.listener(engine, pool),
+			Clock: clock, Listener: s.listener(engine, pool), Metrics: metrics,
 		}, app.WithErrorHandler(fault("dispatcher")))
 		if err != nil {
 			return nil, fmt.Errorf("build the dispatcher: %w", err)
 		}
 		waker = dispatcher
-		maintenance, err := app.NewMaintenance(engine, app.Deps{Maintenance: pg.Maintenance, Clock: clock},
+		maintenance, err := app.NewMaintenance(engine, app.Deps{Maintenance: pg.Maintenance, Clock: clock, Metrics: metrics},
 			app.WithMaintenanceErrorHandler(fault("maintenance")),
 			app.WithPreflightWarningHandler(func(w domain.PreflightWarning) { log.Warn("database preflight", "code", w.Code, "message", w.Message) }))
 		if err != nil {
 			return nil, fmt.Errorf("build the maintenance jobs: %w", err)
 		}
-		flusher, err := app.NewDigestFlusher(engine, app.Deps{Digests: pg.Digests, Maintenance: pg.Maintenance, Clock: clock}, app.WithFlushErrorHandler(fault("digest flush")))
+		flusher, err := app.NewDigestFlusher(engine, app.Deps{Digests: pg.Digests, Maintenance: pg.Maintenance, Clock: clock, Metrics: metrics}, app.WithFlushErrorHandler(fault("digest flush")))
 		if err != nil {
 			return nil, fmt.Errorf("build the digest flusher: %w", err)
 		}
 		expander, err := app.NewBroadcastExpander(engine, app.Deps{
-			Channels: channels, Topics: pg.Topics, Prefs: pg.Prefs, Quotas: quota, QuotaPolicies: pg.Quotas,
-			Audience: audience, Store: pg.Store, Waker: waker, Clock: clock,
+			Channels: channels, Topics: topics, Prefs: pg.Prefs, Quotas: quota, QuotaPolicies: pg.Quotas,
+			Audience: audience, Store: pg.Store, Waker: waker, Clock: clock, Metrics: metrics,
 		}, app.WithBroadcastErrorHandler(fault("broadcast expansion")))
 		if err != nil {
 			return nil, fmt.Errorf("build the broadcast expander: %w", err)
@@ -216,7 +262,7 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (*Service, error) 
 
 	// -- the surfaces
 	if cfg.Role != "worker" {
-		if err := s.surfaces(ctx, pg, channels, stream, precheck, quota, audience, signer, clock, waker); err != nil {
+		if err := s.surfaces(ctx, pg, topics, channels, stream, precheck, quota, audience, signer, clock, waker, metrics, resolver, fault); err != nil {
 			return nil, err
 		}
 	}
@@ -224,22 +270,88 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (*Service, error) 
 	return s, nil
 }
 
-// checkRole refuses a database role that skips row-level security.
-func (s *Service) checkRole(ctx context.Context) error {
-	var name string
-	var privileged bool
-	err := s.pool.QueryRow(ctx, `SELECT current_user::text, rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user`).Scan(&name, &privileged)
+// listenTCP binds addr. ctx bounds the bind, a name lookup included, and not the listener.
+func listenTCP(ctx context.Context, addr string) (net.Listener, error) {
+	var lc net.ListenConfig
+	return lc.Listen(ctx, "tcp", addr)
+}
+
+// serveMetrics binds the listener /metrics is served on. It has no authentication: what it says is
+// counts by channel, route and outcome, and nothing of a recipient, and it belongs on an internal network.
+func (s *Service) serveMetrics(ctx context.Context, handler http.Handler) error {
+	ln, err := listenTCP(ctx, s.cfg.MetricsAddr)
 	if err != nil {
-		return fmt.Errorf("read the database role: %w", err)
+		return fmt.Errorf("listen on %s for metrics: %w", s.cfg.MetricsAddr, err)
+	}
+	s.metricsLn = ln
+	s.closers = append(s.closers, func() { _ = ln.Close() })
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", handler)
+	s.metricsSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
+		ErrorLog: slog.NewLogLogger(s.log.Handler(), slog.LevelError)}
+	return nil
+}
+
+// ownerPool connects NOTIFY_PG_OWNER_DSN, and refuses a role that could not make a partition: found here, and
+// not by the first notification of a month that is not there.
+func (s *Service) ownerPool(ctx context.Context) (*pgxpool.Pool, error) {
+	pool, err := pgxpool.New(ctx, s.cfg.OwnerDSN)
+	if err != nil {
+		return nil, fmt.Errorf("NOTIFY_PG_OWNER_DSN: connect to PostgreSQL: %w", err)
+	}
+	s.closers = append(s.closers, pool.Close)
+	role, err := s.checkRole(ctx, pool, "NOTIFY_PG_OWNER_DSN")
+	if err != nil {
+		return nil, err
+	}
+	if !role.owns {
+		return nil, fmt.Errorf("NOTIFY_PG_OWNER_DSN connects as %q, which does not own the schema: connect as the role that ran `notifyd migrate`", role.name)
+	}
+	return pool, nil
+}
+
+// dbRole is what matters of the role a pool connects as.
+type dbRole struct {
+	name       string
+	privileged bool // a superuser, or one that bypasses row-level security
+	owns       bool // it has the privileges of the tables' owner
+	mayOwn     bool // it has them, or may take them on with SET ROLE
+}
+
+// checkRole reads the role of pool, the one setting names, and refuses one that skips row-level security.
+func (s *Service) checkRole(ctx context.Context, pool *pgxpool.Pool, setting string) (dbRole, error) {
+	var r dbRole
+	err := pool.QueryRow(ctx, `
+SELECT current_user::text, r.rolsuper OR r.rolbypassrls,
+       EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = to_regclass('notifications') AND pg_has_role(c.relowner, 'USAGE')),
+       EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = to_regclass('notifications') AND pg_has_role(c.relowner, 'MEMBER'))
+  FROM pg_roles r WHERE r.rolname = current_user`).Scan(&r.name, &r.privileged, &r.owns, &r.mayOwn)
+	if err != nil {
+		return r, fmt.Errorf("%s: read the database role: %w", setting, err)
 	}
 	switch {
-	case !privileged:
-		return nil
+	case !r.privileged:
+		return r, nil
 	case s.cfg.AllowPrivilegedRole:
-		s.log.Warn("the database role bypasses row-level security: tenant isolation is NOT held", "role", name)
+		s.log.Warn("the database role bypasses row-level security: tenant isolation is NOT held", "setting", setting, "role", r.name)
+		return r, nil
+	}
+	return r, fmt.Errorf("%s: the database role %q is a superuser or bypasses row-level security, so the schema's tenant isolation would not hold: connect as a role with neither (docs/security.md), or set NOTIFY_ALLOW_PRIVILEGED_DB_ROLE for a throwaway development database", setting, r.name)
+}
+
+// checkSchema refuses a database whose schema is not the one this build carries (D61): a missing table or
+// policy is found here and not by the request that needs it. A database a newer build migrated is refused
+// too, unless the operator says to start anyway.
+func (s *Service) checkSchema(ctx context.Context) error {
+	err := migrations.Check(ctx, s.pool)
+	if errors.Is(err, migrations.ErrAhead) && s.cfg.AllowNewerSchema {
+		s.log.Warn("the database is ahead of this build: started because NOTIFY_ALLOW_NEWER_SCHEMA is set", "error", err.Error())
 		return nil
 	}
-	return fmt.Errorf("the database role %q is a superuser or bypasses row-level security, so the schema's tenant isolation would not hold: connect as the table owner (a role with neither), or set NOTIFY_ALLOW_PRIVILEGED_DB_ROLE for a throwaway development database", name)
+	if err != nil {
+		return fmt.Errorf("the database schema: %w", err)
+	}
+	return nil
 }
 
 // listener is the LISTEN end of the dispatcher's wakeups, when the configuration asks for one.
@@ -287,7 +399,7 @@ func (s *Service) unsubscribe(ctx context.Context, resolver ports.SecretResolver
 
 // providerFactories is what each provider name in channel_providers builds. A new provider is a factory
 // here and a row there, and nothing in fan-out, persistence or preferences knows its name (NR-016).
-func providerFactories(topics ports.TopicRegistry, links email.UnsubscribeLinks) map[string]providers.Factory {
+func providerFactories(links email.UnsubscribeLinks, extra ...email.SMTPOption) map[string]providers.Factory {
 	needLinks := func() error {
 		if links == nil {
 			return errors.New("no unsubscribe link can be made: set NOTIFY_UNSUBSCRIBE_KEYS and NOTIFY_PUBLIC_URL")
@@ -301,15 +413,22 @@ func providerFactories(topics ports.TopicRegistry, links email.UnsubscribeLinks)
 			if err := needLinks(); err != nil {
 				return nil, err
 			}
-			opts := []email.SMTPOption{}
+			opts := slices.Clone(extra)
 			if flag(sp.Config, "require_tls") {
 				opts = append(opts, email.WithSMTPRequireTLS())
+			}
+			auth, err := smtpAuth(sp)
+			if err != nil {
+				return nil, err
+			}
+			if auth != nil {
+				opts = append(opts, email.WithSMTPAuth(auth))
 			}
 			mailer, err := email.NewSMTP(str(sp.Config, "addr"), str(sp.Config, "from"), opts...)
 			if err != nil {
 				return nil, err
 			}
-			return email.New(mailer, topics, links), nil
+			return email.New(mailer, links), nil
 		},
 		"resend": func(sp providers.Spec) (ports.Channel, error) {
 			if err := needLinks(); err != nil {
@@ -323,7 +442,7 @@ func providerFactories(topics ports.TopicRegistry, links email.UnsubscribeLinks)
 			if err != nil {
 				return nil, err
 			}
-			return email.New(mailer, topics, links), nil
+			return email.New(mailer, links), nil
 		},
 		"webhook": func(sp providers.Spec) (ports.Channel, error) {
 			return webhook.New(sp.Secret)
@@ -331,14 +450,39 @@ func providerFactories(topics ports.TopicRegistry, links email.UnsubscribeLinks)
 	}
 }
 
+// smtpAuth is how an smtp row signs in to its relay: config.username with the row's credential as the
+// password, or neither. It is refused without require_tls, so a network that strips the STARTTLS offer
+// gets nothing: net/smtp itself would send the password in clear to a relay it takes for local.
+func smtpAuth(sp providers.Spec) (smtp.Auth, error) {
+	value, given := sp.Config["username"]
+	username, isText := value.(string)
+	switch {
+	case given && (!isText || username == ""):
+		return nil, errors.New("config.username must be a non-empty string")
+	case username == "" && sp.Secret == "":
+		return nil, nil
+	case username == "":
+		return nil, errors.New("the row has a secret_ref and no config.username to sign in with")
+	case sp.Secret == "":
+		return nil, errors.New("config.username needs a password: set the row's secret_ref")
+	}
+	if required, _ := sp.Config["require_tls"].(bool); !required {
+		return nil, errors.New("signing in needs config.require_tls, so the password cannot go in clear")
+	}
+	addr, _ := sp.Config["addr"].(string)
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("config.addr %q is not host:port", addr)
+	}
+	return smtp.PlainAuth("", username, sp.Secret, host), nil
+}
+
 // surfaces builds the REST and gRPC servers and binds their listeners.
-func (s *Service) surfaces(ctx context.Context, pg *postgres.All, channels ports.ChannelRegistry, stream *redis.Stream,
-	precheck ports.PreCheck, quota ports.QuotaCounter, audience ports.AudienceResolver, signer *domain.UnsubscribeSigner, clock ports.Clock, waker ports.Waker) error {
+func (s *Service) surfaces(ctx context.Context, pg *postgres.All, topics *cache.Topics, channels ports.ChannelRegistry, stream *redis.Stream,
+	precheck ports.PreCheck, quota ports.QuotaCounter, audience ports.AudienceResolver, signer *domain.UnsubscribeSigner, clock ports.Clock, waker ports.Waker, metrics ports.Metrics,
+	resolver ports.SecretResolver, fault func(string) func(error)) error {
 	cfg, log := s.cfg, s.log
 	engine := cfg.Engine.WithDefaults()
-	fault := func(what string) func(error) {
-		return func(err error) { log.Error(what, "error", err.Error()) }
-	}
 
 	// One Notifier per realm a producer is bound to: its realm is its configuration (NR-009), and the call
 	// picks the engine by the realm its caller is bound to.
@@ -347,15 +491,16 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, channels ports
 		rcfg := engine
 		rcfg.Realm = realm
 		n, err := app.NewNotifier(rcfg, app.Deps{
-			Channels: channels, Topics: pg.Topics, Prefs: pg.Prefs, Quotas: quota, QuotaPolicies: pg.Quotas,
+			Channels: channels, Topics: topics, Prefs: pg.Prefs, Quotas: quota, QuotaPolicies: pg.Quotas,
 			Audience: audience, Store: pg.Store, Queue: pg.Queue, PreCheck: precheck, Waker: waker, Clock: clock,
+			Metrics: metrics,
 		})
 		if err != nil {
 			return fmt.Errorf("build the Notifier of realm %q: %w", realm, err)
 		}
 		notifiers[realm] = n
 	}
-	route := auth.Route(notifiers)
+	pick := auth.Route(notifiers)
 	if cfg.NATSURL != "" {
 		if err := s.ingest(ctx, notifiers, pg.Poison); err != nil {
 			return err
@@ -363,17 +508,17 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, channels ports
 	}
 
 	inbox, err := app.NewInbox(engine, app.Deps{
-		Channels: channels, Inbox: pg.Inbox, Prefs: pg.Prefs, Renderer: pg.Templates, Topics: pg.Topics,
+		Channels: channels, Inbox: pg.Inbox, Prefs: pg.Prefs, Renderer: pg.Templates, Topics: topics,
 		UnsubscribeSigner: signer, Clock: clock,
 	})
 	if err != nil {
 		return fmt.Errorf("build the Inbox: %w", err)
 	}
-	admin, err := app.NewAdmin(engine, app.Deps{Channels: channels, Maintenance: pg.Maintenance, Prefs: pg.Prefs, Topics: pg.Topics, Waker: waker, PreCheck: precheck})
+	admin, err := app.NewAdmin(engine, app.Deps{Channels: channels, Maintenance: pg.Maintenance, Prefs: pg.Prefs, Topics: topics, Waker: waker, PreCheck: precheck})
 	if err != nil {
 		return fmt.Errorf("build Admin: %w", err)
 	}
-	catalog, err := app.NewCatalog(app.Deps{Channels: channels, TopicWriter: pg.Topics, TemplateWriter: pg.Templates, AddressWriter: pg.Addresses})
+	catalog, err := app.NewCatalog(app.Deps{Channels: channels, TopicWriter: topics, TemplateWriter: pg.Templates, AddressWriter: pg.Addresses})
 	if err != nil {
 		return fmt.Errorf("build the Catalog: %w", err)
 	}
@@ -395,7 +540,6 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, channels ports
 	recipientOpts = append(recipientOpts, auth.WithRefusalHandler(func(err error) { log.Info("recipient token refused", "reason", err.Error()) }))
 	recipients := auth.NewRecipients(keys, recipientOpts...)
 
-	resolver := secrets.New()
 	tokens := map[string]domain.Realm{}
 	for _, ot := range cfg.OperatorTokens {
 		token, err := resolver.Resolve(ctx, ot.Ref)
@@ -411,11 +555,14 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, channels ports
 
 	// -- REST
 	httpDeps := httpapi.Deps{
-		Inbox: inbox, Notifier: &auth.RoutedNotifier{Route: route}, Admin: admin, Catalog: catalogPort, Stream: stream,
+		Inbox: inbox, Notifier: &route.Notifier{Route: pick}, Admin: admin, Catalog: catalogPort, Stream: stream,
 		Identify: recipients.Identify,
 		Ready: []httpapi.Check{
 			{Name: "postgres", Run: s.pool.Ping},
-			{Name: "redis", Run: func(ctx context.Context) error { return s.rdb.Ping(ctx).Err() }},
+			// Without Redis the pre-check misses, quotas fail open and the live stream answers 503 on its
+			// own; nothing is lost or sent twice. Out of the load balancer, every Notify and every inbox
+			// read would fail with it (D62).
+			{Name: "redis", Degrades: true, Run: func(ctx context.Context) error { return s.rdb.Ping(ctx).Err() }},
 			httpapi.PartitionsCheck(pg.Maintenance, clock),
 		},
 	}
@@ -427,16 +574,22 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, channels ports
 		return err
 	}
 	httpDeps.Webhooks = webhooks
-	handler, err := httpapi.New(httpDeps, httpapi.WithErrorHandler(fault("http")))
+	streams, endStreams := context.WithCancel(context.WithoutCancel(ctx))
+	s.closers = append(s.closers, endStreams)
+	handler, err := httpapi.New(httpDeps, httpapi.WithErrorHandler(fault("http")), httpapi.WithMetrics(metrics), httpapi.WithStreamsUntil(streams),
+		httpapi.WithAccessLog(log), httpapi.WithStreamLimits(cfg.MaxStreams, cfg.MaxStreamsPerRecipient))
 	if err != nil {
 		return fmt.Errorf("build the REST surface: %w", err)
 	}
-	s.httpLn, err = net.Listen("tcp", cfg.HTTPAddr)
+	s.httpLn, err = listenTCP(ctx, cfg.HTTPAddr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", cfg.HTTPAddr, err)
 	}
 	s.closers = append(s.closers, func() { _ = s.httpLn.Close() })
-	s.httpSrv = &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
+	s.httpSrv = &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
+		ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelError)}
+	// A live stream never goes idle, so a shutdown ends them as it starts.
+	s.httpSrv.RegisterOnShutdown(endStreams)
 
 	// -- gRPC
 	principal := auth.FirstPrincipal(auth.MTLSPrincipal)
@@ -449,17 +602,26 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, channels ports
 	}
 	unary, streamIc := auth.RealmInterceptors(cfg.Bindings, principal,
 		auth.WithDenied(func(p string) { log.Warn("a producer with no realm binding was refused", "principal", p) }),
+		// A balancer's health check is no producer's call and reads no realm.
+		auth.WithPublicServices(healthpb.Health_ServiceDesc.ServiceName),
 		auth.WithFault(func(err error) { log.Info("a producer's credentials were refused", "reason", err.Error()) }))
-	serverOpts := []grpc.ServerOption{grpc.ChainUnaryInterceptor(unary), grpc.ChainStreamInterceptor(streamIc)}
+	// Counting is outermost, so a call the realm interceptor refuses is counted too. Recovery is next, so a
+	// panic in anything below it, the realm interceptor included, is an Internal that is counted.
+	countUnary, countStream := grpcserver.MetricsInterceptors(metrics)
+	recoverUnary, recoverStream := grpcserver.RecoveryInterceptors(fault("grpc"))
+	serverOpts := append(grpcserver.Limits(),
+		grpc.ChainUnaryInterceptor(countUnary, recoverUnary, unary), grpc.ChainStreamInterceptor(countStream, recoverStream, streamIc))
 	if creds, err := s.grpcCredentials(); err != nil {
 		return err
 	} else if creds != nil {
 		serverOpts = append(serverOpts, grpc.Creds(creds))
 	}
 	s.grpcSrv = grpc.NewServer(serverOpts...)
-	grpcserver.NewRouted(route, grpcserver.WithErrorHandler(fault("grpc producer"))).Register(s.grpcSrv)
+	grpcserver.NewRouted(pick, grpcserver.WithErrorHandler(fault("grpc producer"))).Register(s.grpcSrv)
 	grpcserver.NewCatalog(catalogPort, adminPort, auth.RealmOf, grpcserver.WithCatalogErrorHandler(fault("grpc catalog"))).Register(s.grpcSrv)
-	s.grpcLn, err = net.Listen("tcp", cfg.GRPCAddr)
+	s.health = health.NewServer() // SERVING until the shutdown turns it
+	healthpb.RegisterHealthServer(s.grpcSrv, s.health)
+	s.grpcLn, err = listenTCP(ctx, cfg.GRPCAddr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", cfg.GRPCAddr, err)
 	}
@@ -501,13 +663,23 @@ func (s *Service) grpcCredentials() (credentials.TransportCredentials, error) {
 	return credentials.NewTLS(conf), nil
 }
 
-// Run serves and works until ctx ends or a loop fails, then stops gracefully: the surfaces finish what they
-// are answering, and the loops finish the pass they are in. The first failure of any part ends all of them.
+// catalogTTL is how long a topic's definition and a template's active version are kept (D66): a change made
+// through another replica is seen here after it.
+const catalogTTL = 10 * time.Second
+
+// surfaceGrace is how long the surfaces get to finish what they are answering; a request is seconds, and a
+// client retries elsewhere.
+const surfaceGrace = 15 * time.Second
+
+// Run serves and works until ctx ends or a loop fails, then stops gracefully: the surfaces end their live
+// streams and finish what they are answering, and the loops finish the pass they are in, their sends
+// included, within NOTIFY_SHUTDOWN_GRACE. The first failure of any part ends all of them.
 func (s *Service) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var (
-		wg       sync.WaitGroup
+		loops    sync.WaitGroup // the workers, which finish their pass after ctx ends
+		serving  sync.WaitGroup // the listeners, which return when their server is stopped
 		mu       sync.Mutex
 		firstErr error
 	)
@@ -523,48 +695,83 @@ func (s *Service) Run(ctx context.Context) error {
 		cancel()
 	}
 	for _, l := range s.loops {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			fail(l.name, l.run(ctx))
-		}()
+		loops.Go(func() { fail(l.name, l.run(ctx)) })
 	}
 	if s.httpSrv != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		serving.Go(func() {
 			if err := s.httpSrv.Serve(s.httpLn); !errors.Is(err, http.ErrServerClosed) {
 				fail("http", err)
 			}
-		}()
+		})
 	}
 	if s.grpcSrv != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			fail("grpc", s.grpcSrv.Serve(s.grpcLn))
-		}()
+		serving.Go(func() {
+			// A stop can come before Serve has begun, and is as clean a stop as it is for HTTP.
+			if err := s.grpcSrv.Serve(s.grpcLn); !errors.Is(err, grpc.ErrServerStopped) {
+				fail("grpc", err)
+			}
+		})
+	}
+	if s.metricsSrv != nil {
+		serving.Go(func() {
+			if err := s.metricsSrv.Serve(s.metricsLn); !errors.Is(err, http.ErrServerClosed) {
+				fail("metrics", err)
+			}
+		})
 	}
 
 	<-ctx.Done()
-	stopCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-	defer stop()
-	if s.httpSrv != nil {
-		_ = s.httpSrv.Shutdown(stopCtx)
+	s.stop(context.WithoutCancel(ctx), &loops)
+	// The scraper's listener goes last, so the last counts of a shutdown can still be read.
+	if s.metricsSrv != nil {
+		_ = s.metricsSrv.Close()
 	}
-	if s.grpcSrv != nil {
-		done := make(chan struct{})
-		go func() { s.grpcSrv.GracefulStop(); close(done) }()
-		select {
-		case <-done:
-		case <-stopCtx.Done():
-			s.grpcSrv.Stop()
-		}
-	}
-	wg.Wait()
+	serving.Wait()
 	mu.Lock()
 	defer mu.Unlock()
 	return firstErr
+}
+
+// stop shuts the surfaces down at once and side by side, so one cannot spend the other's time, and waits for
+// the loops to finish, all within the shutdown grace.
+func (s *Service) stop(ctx context.Context, loops *sync.WaitGroup) {
+	all, cancelAll := context.WithTimeout(ctx, s.cfg.ShutdownGrace)
+	defer cancelAll()
+	surfaces, cancelSurfaces := context.WithTimeout(all, surfaceGrace)
+	defer cancelSurfaces()
+	var stopping sync.WaitGroup
+	if s.health != nil {
+		s.health.Shutdown() // a balancer stops sending before the connections are refused
+	}
+	if s.httpSrv != nil {
+		stopping.Go(func() {
+			if err := s.httpSrv.Shutdown(surfaces); err != nil {
+				_ = s.httpSrv.Close()
+			}
+		})
+	}
+	if s.grpcSrv != nil {
+		stopping.Go(func() {
+			done := make(chan struct{})
+			go func() { s.grpcSrv.GracefulStop(); close(done) }()
+			select {
+			case <-done:
+			case <-surfaces.Done():
+				s.grpcSrv.Stop()
+			}
+		})
+	}
+	done := make(chan struct{})
+	go func() {
+		stopping.Wait()
+		loops.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-all.Done():
+		s.log.Warn("the shutdown grace ended with work in flight: it is redelivered after its lease", "grace", s.cfg.ShutdownGrace.String())
+	}
 }
 
 // Close releases what Build opened. It is safe to call twice.
@@ -597,6 +804,15 @@ func (s *Service) ingest(ctx context.Context, notifiers map[domain.Realm]ports.N
 	}); err != nil {
 		return fmt.Errorf("the ingest stream: %w", err)
 	}
+	// The dead-letter copies have a stream of their own, so no ingest consumer can be given one, and what an
+	// operator has not read is kept as long as a message that was not ingested (a copy is not erasable: it
+	// ends with the stream's MaxAge).
+	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+		Name: "NOTIFY_DLQ", Subjects: []string{natsingest.DLQPrefix + ".>"}, Replicas: s.cfg.NATSReplicas,
+		Storage: jetstream.FileStorage, Retention: jetstream.LimitsPolicy, MaxAge: 7 * 24 * time.Hour,
+	}); err != nil {
+		return fmt.Errorf("the dead-letter stream: %w", err)
+	}
 	const maxDeliver = 10
 	for realm, notifier := range notifiers {
 		consumer, err := js.CreateOrUpdateConsumer(ctx, stream, jetstream.ConsumerConfig{
@@ -608,6 +824,7 @@ func (s *Service) ingest(ctx context.Context, notifiers map[domain.Realm]ports.N
 		}
 		in := natsingest.New(map[domain.Realm]ports.Notifier{realm: notifier}, sink, js,
 			natsingest.WithMaxDeliver(maxDeliver),
+			natsingest.WithWorkers(s.cfg.NATSConcurrency),
 			natsingest.WithErrorHandler(func(err error) { s.log.Warn("ingest", "realm", string(realm), "event", err.Error()) }))
 		s.loops = append(s.loops, namedLoop{"nats ingest " + string(realm), func(ctx context.Context) error { return in.Run(ctx, consumer) }})
 	}

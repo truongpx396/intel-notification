@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -162,11 +164,12 @@ func (f *inboxFake) Unsubscribe(_ context.Context, token string) error {
 
 // adminFake is a ports.Admin that remembers each call.
 type adminFake struct {
-	mu       sync.Mutex
-	calls    []call
-	onErase  func(domain.Identity) (map[string]int, error)
-	onReplay func(id string) error
-	onTenant func(domain.TenantPreference) error
+	mu        sync.Mutex
+	calls     []call
+	onErase   func(domain.Identity) (map[string]int, error)
+	onReplay  func(id string) error
+	onTenants func([]domain.TenantPreference) error
+	onTenant  func(domain.TenantPreference) error
 }
 
 var _ ports.Admin = (*adminFake)(nil)
@@ -203,6 +206,18 @@ func (a *adminFake) SetTenantPreference(_ context.Context, r domain.Realm, p dom
 	a.rec("SetTenantPreference", domain.Identity{Realm: r}, p)
 	if a.onTenant != nil {
 		return a.onTenant(p)
+	}
+	return nil
+}
+
+func (a *adminFake) SetTenantPreferences(_ context.Context, r domain.Realm, ps []domain.TenantPreference) error {
+	args := make([]any, len(ps))
+	for i, p := range ps {
+		args[i] = p
+	}
+	a.rec("SetTenantPreferences", domain.Identity{Realm: r}, args...)
+	if a.onTenants != nil {
+		return a.onTenants(ps)
 	}
 	return nil
 }
@@ -1022,6 +1037,7 @@ func TestErasingARecipientReportsTheRowsRemoved(t *testing.T) {
 	}
 }
 
+// R-20: the rows go to the engine together, which writes all of them or none.
 func TestATenantsDefaultsAreSetUnderTheOperatorsRealmAndThePathsTenant(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
@@ -1031,24 +1047,34 @@ func TestATenantsDefaultsAreSetUnderTheOperatorsRealmAndThePathsTenant(t *testin
 		t.Fatalf("status %d %s", rec.Code, rec.Body.String())
 	}
 	calls := f.admin.Calls()
-	if len(calls) != 2 || calls[0].ID.Realm != realm {
-		t.Fatalf("calls %+v, want two, under the operator's realm", calls)
+	if len(calls) != 1 || calls[0].Method != "SetTenantPreferences" || calls[0].ID.Realm != realm {
+		t.Fatalf("calls %+v, want one with every row, under the operator's realm", calls)
 	}
-	if p := calls[0].Args[0].(domain.TenantPreference); p != (domain.TenantPreference{Tenant: domain.Tenant{Kind: "workspace", ID: "w1"}, Topic: "a", Channel: "email", Enabled: false, Locked: true}) {
-		t.Errorf("first default = %+v", p)
+	tenant := domain.Tenant{Kind: "workspace", ID: "w1"}
+	want := []any{
+		domain.TenantPreference{Tenant: tenant, Topic: "a", Channel: "email", Enabled: false, Locked: true},
+		domain.TenantPreference{Tenant: tenant, Topic: "b", Channel: "in_app", Enabled: true},
+	}
+	if !reflect.DeepEqual(calls[0].Args, want) {
+		t.Errorf("rows = %+v, want %+v", calls[0].Args, want)
 	}
 
 	f2 := newFixture(t)
-	f2.admin.onTenant = func(p domain.TenantPreference) error {
-		if p.Topic == "b" {
-			return fmt.Errorf("set tenant preference: %w", &domain.ValidationError{Problems: []domain.Problem{{Field: "Enabled", Message: `topic "b" is essential`, Err: domain.ErrPreferenceLocked}}})
-		}
-		return nil
+	f2.admin.onTenants = func([]domain.TenantPreference) error {
+		return &domain.RowError{Row: 2, Err: fmt.Errorf("set tenant preference: %w", &domain.ValidationError{Problems: []domain.Problem{{Field: "Enabled", Message: `topic "c" is essential`, Err: domain.ErrPreferenceLocked}}})}
 	}
 	rec = f2.do("PUT", "/admin/tenants/workspace/w1/preferences", "operator-secret",
-		`[{"topic":"a","channel":"email","enabled":true,"locked":false},{"topic":"b","channel":"email","enabled":false,"locked":false}]`)
-	if rec.Code != 422 || !strings.Contains(rec.Body.String(), `"row":1`) || !strings.Contains(rec.Body.String(), "essential") {
+		`[{"topic":"a","channel":"email","enabled":true},{"topic":"b","channel":"email","enabled":true},{"topic":"c","channel":"email","enabled":false}]`)
+	if rec.Code != 422 || !strings.Contains(rec.Body.String(), `"row":2`) || !strings.Contains(rec.Body.String(), "essential") {
 		t.Errorf("= %d %s, want a 422 that names the row that was refused and why", rec.Code, rec.Body.String())
+	}
+
+	// A row that does not say whether it is enabled refuses the whole body, before the engine is asked.
+	f3 := newFixture(t)
+	rec = f3.do("PUT", "/admin/tenants/workspace/w1/preferences", "operator-secret",
+		`[{"topic":"a","channel":"email","enabled":true},{"topic":"b","channel":"email"}]`)
+	if rec.Code != 400 || len(f3.admin.Calls()) != 0 {
+		t.Errorf("= %d %s after %+v, want 400 and nothing asked of the engine", rec.Code, rec.Body.String(), f3.admin.Calls())
 	}
 }
 
@@ -1370,5 +1396,126 @@ func TestAnAddressFaultIsReportedAndShownAsOne(t *testing.T) {
 	rec := f.do("PUT", "/admin/recipients/addresses", "operator-secret", `{"tenant":{"kind":"workspace","id":"w1"},"recipient":{"kind":"user","id":"u1"},"channel":"email","addresses":[]}`)
 	if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "relation") || len(f.reported()) != 1 {
 		t.Fatalf("status %d %s with %d reports, want a 500 that says nothing of the fault, and the fault reported", rec.Code, rec.Body, len(f.reported()))
+	}
+}
+
+// R-10. A dependency the service can serve without does not take it out of the load balancer when it is
+// down: a fast path never holds correctness (constitution VII). It is named, reported once and measured.
+func TestReadyzStaysReadyWithoutADependencyItCanServeWithout(t *testing.T) {
+	t.Parallel()
+	var redisDown, pgDown atomic.Bool
+	redisDown.Store(true)
+	m := notifytest.NewMetrics()
+	var reports faults
+	h, err := httpapi.New(httpapi.Deps{
+		Inbox:    &inboxFake{},
+		Identify: func(*http.Request) (domain.Identity, error) { return domain.Identity{}, errors.New("no") },
+		Ready: []httpapi.Check{
+			{Name: "postgres", Run: func(context.Context) error {
+				if pgDown.Load() {
+					return errors.New("down")
+				}
+				return nil
+			}},
+			{Name: "redis", Degrades: true, Run: func(ctx context.Context) error {
+				// A dependency that hangs must not hold the probe: an orchestrator times it out in seconds.
+				if d, ok := ctx.Deadline(); !ok || time.Until(d) > time.Second {
+					return errors.New("given too long")
+				}
+				if redisDown.Load() {
+					return errors.New("dial tcp 10.0.0.9:6379: connection refused")
+				}
+				return nil
+			}},
+		},
+	}, httpapi.WithMetrics(m), httpapi.WithErrorHandler(reports.add))
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := func() (int, string) {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", "/readyz", nil))
+		return rec.Code, rec.Body.String()
+	}
+	up := func(want float64) {
+		t.Helper()
+		if got, ok := m.GaugeWith(domain.MetricDependencyUp, map[string]string{domain.LabelDependency: "redis"}); !ok || got != want {
+			t.Errorf("gauge %s{dependency=redis} = %v, %v, want %v", domain.MetricDependencyUp, got, ok, want)
+		}
+	}
+	for range 2 {
+		code, body := probe()
+		if code != 200 || !strings.Contains(body, `"degraded":["redis"]`) || strings.Contains(body, "10.0.0.9") {
+			t.Fatalf("/readyz with redis down = %d %s, want 200 naming it as degraded and nothing of the fault", code, body)
+		}
+	}
+	up(0)
+	if got := reports.all(); len(got) != 1 || !strings.Contains(got[0].Error(), "redis") {
+		t.Errorf("reported %v, want redis once, not once a probe", got)
+	}
+
+	redisDown.Store(false)
+	if code, body := probe(); code != 200 || strings.Contains(body, "degraded") {
+		t.Errorf("/readyz with redis back = %d %s, want 200 with nothing degraded", code, body)
+	}
+	up(1)
+	redisDown.Store(true)
+	probe()
+	if got := reports.all(); len(got) != 2 {
+		t.Errorf("reported %d times after a second outage, want 2", len(got))
+	}
+
+	pgDown.Store(true)
+	if code, body := probe(); code != http.StatusServiceUnavailable || !strings.Contains(body, "postgres") {
+		t.Errorf("/readyz with postgres down = %d %s, want 503 naming it", code, body)
+	}
+}
+
+// A client may not heed the deadline it is given (go-redis does not, unless asked to): the probe answers
+// all the same, or the orchestrator times it out and the replica leaves the load balancer after all.
+func TestReadyzDoesNotWaitForACheckThatIgnoresItsDeadline(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	h, err := httpapi.New(httpapi.Deps{
+		Inbox:    &inboxFake{},
+		Identify: func(*http.Request) (domain.Identity, error) { return domain.Identity{}, errors.New("no") },
+		Ready: []httpapi.Check{{Name: "redis", Degrades: true, Run: func(context.Context) error {
+			<-release
+			return nil
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	answered := make(chan string, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", "/readyz", nil))
+		answered <- fmt.Sprintf("%d %s", rec.Code, rec.Body.String())
+	}()
+	select {
+	case got := <-answered:
+		if !strings.HasPrefix(got, "200") || !strings.Contains(got, `"degraded":["redis"]`) {
+			t.Errorf("/readyz with a check that hangs = %s, want 200 naming it degraded", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the probe waited for a check that ignores its deadline")
+	}
+}
+
+// D68.
+func TestABroadcastReplayThatSaysSomethingElseIsAnsweredAsOne(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.notifier.OnBroadcast = func(context.Context, domain.BroadcastRequest) (domain.BroadcastReceipt, error) {
+		return domain.BroadcastReceipt{BroadcastID: "b-7", ContentMismatch: true}, nil
+	}
+	rec := f.do("POST", "/admin/notifications/broadcast", "operator-secret",
+		`{"tenant":{"kind":"workspace","id":"w1"},"recipients":[{"kind":"user","id":"u1"}],"topic":"release_notes","idem_key":"release:1.2"}`)
+	var got map[string]any
+	decode(t, rec, &got)
+	if rec.Code != http.StatusAccepted || got["applied"] != false || got["content_mismatch"] != true {
+		t.Errorf("status %d body %s, want 202, not applied, and the mismatch said", rec.Code, rec.Body.String())
 	}
 }

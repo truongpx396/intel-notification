@@ -106,7 +106,7 @@ func (p *recPreCheck) Seen(_ context.Context, key string) (string, bool, error) 
 
 func (p *recPreCheck) Remember(_ context.Context, key, id string, ttl time.Duration) error {
 	p.ev.add("remember")
-	p.remembered = append(p.remembered, notifytest.PreCheckWrite{Key: key, NotificationID: id, TTL: ttl})
+	p.remembered = append(p.remembered, notifytest.PreCheckWrite{Key: key, Entry: id, TTL: ttl})
 	return p.rememberErr
 }
 
@@ -137,6 +137,8 @@ type noteFx struct {
 	pre    *recPreCheck
 	noPre  bool
 	waker  ports.Waker // nil: the Notifier wakes no dispatcher
+
+	metrics ports.Metrics // nil: nothing is counted
 }
 
 func newNoteFx(t *testing.T) *noteFx {
@@ -171,7 +173,7 @@ func (f *noteFx) build() *app.Notifier {
 	if !f.noPre {
 		d.PreCheck = f.pre
 	}
-	d.Waker = f.waker
+	d.Waker, d.Metrics = f.waker, f.metrics
 	n, err := app.NewNotifier(f.cfg, d)
 	if err != nil {
 		f.t.Fatalf("NewNotifier: %v", err)
@@ -332,8 +334,9 @@ func TestPreCheckIsReadBeforeAndWrittenAfterTheCommit(t *testing.T) {
 		t.Fatalf("%d entries remembered, want 1", len(f.pre.remembered))
 	}
 	w := f.pre.remembered[0]
-	if w.Key != want || w.NotificationID != "n-1" || w.TTL != 6*time.Hour {
-		t.Errorf("remembered %+v, want key %s, id n-1 and the configured PreCheckTTL 6h", w, want)
+	entry := domain.PreCheckEntry("n-1", domain.ContentFingerprint(f.note("invoice:42:overdue")))
+	if w.Key != want || w.Entry != entry || w.TTL != 6*time.Hour {
+		t.Errorf("remembered %+v, want key %s, entry %s and the configured PreCheckTTL 6h", w, want, entry)
 	}
 }
 

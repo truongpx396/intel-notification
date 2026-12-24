@@ -15,8 +15,8 @@ import (
 	"github.com/truongpx396/intel-notification/ports"
 )
 
-// PreCheck is the Redis ports.PreCheck (D18). An entry is the notification's id
-// under the durable guard's key, written after the commit it reports, so it can
+// PreCheck is the Redis ports.PreCheck (D18). An entry is what the engine says of the
+// notification (its id and what it said), under the durable guard's key, written after the commit it reports, so it can
 // only ever be a miss for work that was not committed.
 //
 // It is a fast path and stays one: a Redis fault is a miss. Seen answers "not seen"
@@ -62,10 +62,10 @@ func NewPreCheck(rdb goredis.Cmdable, opts ...Option) *PreCheck {
 
 // Seen implements ports.PreCheck. It reads and creates nothing.
 func (p *PreCheck) Seen(ctx context.Context, key string) (string, bool, error) {
-	id, err := p.rdb.Get(ctx, key).Result()
+	entry, err := p.rdb.Get(ctx, key).Result()
 	switch {
 	case err == nil:
-		return id, true, nil
+		return entry, true, nil
 	case errors.Is(err, goredis.Nil):
 		return "", false, nil
 	default:
@@ -76,14 +76,14 @@ func (p *PreCheck) Seen(ctx context.Context, key string) (string, bool, error) {
 
 // Remember implements ports.PreCheck. The entry lives for ttl, or for the cap when
 // that is shorter.
-func (p *PreCheck) Remember(ctx context.Context, key, notificationID string, ttl time.Duration) error {
+func (p *PreCheck) Remember(ctx context.Context, key, entry string, ttl time.Duration) error {
 	if ttl <= 0 {
 		return fmt.Errorf("redis pre-check: ttl %v is not positive, so the entry would never lapse", ttl)
 	}
 	if p.maxTTL > 0 && ttl > p.maxTTL {
 		ttl = p.maxTTL
 	}
-	if err := p.rdb.Set(ctx, key, notificationID, ttl).Err(); err != nil {
+	if err := p.rdb.Set(ctx, key, entry, ttl).Err(); err != nil {
 		p.onError("remember", err)
 	}
 	return nil

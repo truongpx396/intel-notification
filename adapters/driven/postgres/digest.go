@@ -12,13 +12,14 @@ import (
 )
 
 // digestJoinSQL adds a member to the open window, sealing it — and pulling its
-// flush time forward — when it reaches $9 members. A concurrent append that
-// sealed the window first makes this match nothing, and the caller opens the
-// next window.
+// flush time forward — when it reaches $9 members. $10 is the member's created_at.
+// A concurrent append that sealed the window first makes this match nothing, and
+// the caller opens the next window.
 const digestJoinSQL = `
 UPDATE digest_buffer
-   SET member_ids   = member_ids || $8::uuid,
-       member_count = member_count + 1,
+   SET member_ids        = member_ids || $8::uuid,
+       member_created_at = member_created_at || $10::timestamptz,
+       member_count      = member_count + 1,
        sealed_at    = CASE WHEN member_count + 1 >= $9::int THEN now() END,
        flush_at     = CASE WHEN member_count + 1 >= $9::int THEN now() ELSE flush_at END
  WHERE realm = $1 AND tenant_kind = $2 AND tenant_id = $3
@@ -33,11 +34,11 @@ RETURNING id::text`
 // transaction.
 const digestOpenSQL = `
 INSERT INTO digest_buffer (realm, tenant_kind, tenant_id, recipient_kind, recipient_id,
-                           topic, channel, shard, member_ids, member_count, flush_at, sealed_at)
+                           topic, channel, shard, member_ids, member_count, flush_at, sealed_at, member_created_at)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, ARRAY[$9::uuid], 1,
         CASE WHEN $10::int = 1 THEN now()
              ELSE now() + $11::bigint * interval '1 microsecond' END,
-        CASE WHEN $10::int = 1 THEN now() END)
+        CASE WHEN $10::int = 1 THEN now() END, ARRAY[$12::timestamptz])
 ON CONFLICT (realm, tenant_kind, tenant_id, recipient_kind, recipient_id, topic, channel)
     WHERE sealed_at IS NULL DO NOTHING
 RETURNING id::text`
@@ -53,6 +54,9 @@ func appendDigest(ctx context.Context, q querier, m domain.DigestMember, window 
 	if max < 1 {
 		return "", fmt.Errorf("digest: max must be >= 1, got %d", max)
 	}
+	if m.NotificationCreatedAt.IsZero() {
+		return "", errors.New("digest: a member needs its notification's created_at to be read by")
+	}
 	id := m.Identity
 	scope := identityArgs(id)
 	// Join, else open, else someone opened it between the two: join again. A
@@ -61,7 +65,7 @@ func appendDigest(ctx context.Context, q querier, m domain.DigestMember, window 
 	for range 16 {
 		var windowID string
 		err := q.QueryRow(ctx, digestJoinSQL, append(scope, string(m.Topic), string(m.Channel),
-			m.NotificationID, max)...).Scan(&windowID)
+			m.NotificationID, max, m.NotificationCreatedAt)...).Scan(&windowID)
 		if err == nil {
 			return windowID, nil
 		}
@@ -69,7 +73,7 @@ func appendDigest(ctx context.Context, q querier, m domain.DigestMember, window 
 			return "", fmt.Errorf("digest join: %w", err)
 		}
 		err = q.QueryRow(ctx, digestOpenSQL, append(scope, string(m.Topic), string(m.Channel),
-			int16(m.Shard), m.NotificationID, max, micros(window))...).Scan(&windowID)
+			int16(m.Shard), m.NotificationID, max, micros(window), m.NotificationCreatedAt)...).Scan(&windowID)
 		if err == nil {
 			return windowID, nil
 		}

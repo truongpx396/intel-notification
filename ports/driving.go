@@ -23,7 +23,9 @@ type Notifier interface {
 
 	// NotifyTx does the same inside a transaction the caller owns and commits
 	// (D28). The engine never commits or rolls it back. A remote Notifier returns
-	// domain.ErrTxUnsupported.
+	// domain.ErrTxUnsupported. In a transaction stricter than READ COMMITTED, a key
+	// committed since its snapshot is a serialization failure (SQLSTATE 40001), and
+	// the transaction run again gets the replay.
 	NotifyTx(ctx context.Context, tx Tx, n domain.Notification) (domain.Receipt, error)
 
 	// Broadcast records a durable broadcast and returns; expansion runs in the
@@ -73,6 +75,10 @@ type Admin interface {
 	// ReplayDeadLetter re-drives one dead letter, once: a second call is a no-op.
 	ReplayDeadLetter(ctx context.Context, realm domain.Realm, deadLetterID string) error
 	SetTenantPreference(ctx context.Context, realm domain.Realm, p domain.TenantPreference) error
+	// SetTenantPreferences sets many of them together or none: every row is checked as SetTenantPreference
+	// checks one before any is written, and they are written in one transaction. A refused row is a
+	// *domain.RowError naming the first of them.
+	SetTenantPreferences(ctx context.Context, realm domain.Realm, ps []domain.TenantPreference) error
 }
 
 // Catalog is the management surface of service mode (D31): what a producer in any language does through
@@ -133,7 +139,9 @@ type Jobs interface {
 // Dispatcher drains the queue. It runs in the worker role.
 type Dispatcher interface {
 	// Run claims across every shard until ctx ends, adaptively: again at once
-	// after a full batch, backing off to Config.PollInterval when empty (D22).
+	// after a full batch, backing off to Config.PollInterval when empty (D22). When
+	// ctx ends it claims no more, and returns once the deliveries it has claimed are
+	// recorded: their sends are not cancelled by ctx.
 	Run(ctx context.Context) error
 
 	// Drain processes one batch from one shard: the unit Run repeats, exposed so

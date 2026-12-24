@@ -3,6 +3,8 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"html"
+	htmltemplate "html/template"
 	"io"
 	"maps"
 	"reflect"
@@ -66,7 +68,7 @@ var templateFuncs = template.FuncMap{
 	"title":    func(v any) string { return titleCase(text(v)) },
 	"trim":     func(v any) string { return strings.TrimSpace(text(v)) },
 	"join":     joinList,
-	"default":  func(def, v any) any { return orDefaultValue(def, v) },
+	"default":  orDefaultValue,
 	"truncate": truncate,
 }
 
@@ -306,8 +308,13 @@ func ExecuteTemplate(name, body string, data any) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return runTemplate(name, data, t.Execute)
+}
+
+// runTemplate runs a parsed template over data into a bounded output.
+func runTemplate(name string, data any, execute func(io.Writer, any) error) (string, error) {
 	w := &boundedWriter{limit: MaxRenderedBytes}
-	if err := t.Execute(w, data); err != nil {
+	if err := execute(w, data); err != nil {
 		if errors.Is(err, errTooLarge) {
 			return "", invalid("%s writes more than %d bytes", name, MaxRenderedBytes)
 		}
@@ -367,27 +374,153 @@ func checkData(v any) error {
 	return nil
 }
 
-// Render returns the content of t for req: its subject and body, and its structured data, each string
-// run as a template over the request's data (or, for a digest, over its members).
-func (t Template) Render(req RenderRequest) (RenderedContent, error) {
+// ValidateFor is Validate for a channel whose body is read as format: an HTML body must
+// also be one that can be escaped, so that what is saved can be sent.
+func (t Template) ValidateFor(format BodyFormat) error {
+	if err := t.Validate(); err != nil {
+		return err
+	}
+	if format != FormatHTML {
+		return nil
+	}
+	if err := checkHTML(t.Body); err != nil {
+		var v ValidationError
+		v.add("Body", err.Error(), ErrInvalidTemplate)
+		return v.err()
+	}
+	return nil
+}
+
+// parseHTML parses body as parseTemplate does, restrictions and all, into a template that
+// escapes what it writes for the HTML around it.
+func parseHTML(name, body string) (*htmltemplate.Template, error) {
+	if _, err := parseTemplate(name, body); err != nil {
+		return nil, err
+	}
+	t, err := htmltemplate.New(name).Option("missingkey=error").Funcs(templateFuncs).Parse(body)
+	if err != nil {
+		return nil, invalid("%s: %v", name, err)
+	}
+	return t, nil
+}
+
+// checkName is the template that calls the body in checkHTML; a body's own definitions cannot take it.
+const checkName = "notify\x00check"
+
+// checkHTML reports whether body can be escaped. html/template finds what it cannot when
+// it first runs a template, and running one over no data would fail for its keys and could
+// loop; so the body is called from a branch that is never taken, which is escaped with
+// everything it calls and executes nothing.
+func checkHTML(body string) error {
+	t, err := parseHTML("body", body)
+	if err != nil {
+		return err
+	}
+	check, err := htmltemplate.New(checkName).Funcs(templateFuncs).Parse(`{{if false}}{{template "body" .}}{{end}}`)
+	if err != nil {
+		return err
+	}
+	// The body, and every template it defines.
+	for _, each := range t.Templates() {
+		if each.Tree == nil {
+			continue
+		}
+		if _, err := check.AddParseTree(each.Name(), each.Tree); err != nil {
+			return invalid("body: %v", err)
+		}
+	}
+	if err := check.Execute(io.Discard, nil); err != nil {
+		return invalid("body cannot be escaped as HTML: %v", err)
+	}
+	return nil
+}
+
+// HTMLFromText is plain text as the body of an HTML message: escaped, so that nothing in
+// it is markup, with its line breaks kept.
+func HTMLFromText(s string) string {
+	s = strings.ReplaceAll(html.EscapeString(s), "\r\n", "\n")
+	return strings.ReplaceAll(s, "\n", "<br>\n")
+}
+
+// ExecuteHTMLTemplate is ExecuteTemplate for an HTML body: what the data carries is escaped
+// for the place it is written to, so it shows as words and cannot become markup, a script
+// or a javascript: link.
+func ExecuteHTMLTemplate(name, body string, data any) (string, error) {
+	t, err := parseHTML(name, body)
+	if err != nil {
+		return "", err
+	}
+	return runTemplate(name, data, t.Execute)
+}
+
+// CompiledTemplate is a Template parsed once for one body format. Rendering it changes nothing, so any
+// number of renders may run at once, and what one is given never reaches another.
+type CompiledTemplate struct {
+	version       int
+	subject, body executer
+	data          any // Template.Data with each string parsed; nil without any
+}
+
+// executer is a parsed text or HTML template.
+type executer interface{ Execute(io.Writer, any) error }
+
+// Compile parses t: its subject, its body for a channel of format, and every string of its structured data.
+// A body for an HTML channel escapes what the data carries; the subject and the data are not markup.
+func (t Template) Compile(format BodyFormat) (*CompiledTemplate, error) {
+	subject, err := parseTemplate("subject", t.Subject)
+	if err != nil {
+		return nil, err
+	}
+	var body executer
+	if format == FormatHTML {
+		body, err = parseHTML("body", t.Body)
+	} else {
+		body, err = parseTemplate("body", t.Body)
+	}
+	if err != nil {
+		return nil, err
+	}
+	c := &CompiledTemplate{version: t.Version, subject: subject, body: body}
+	if len(t.Data) > 0 {
+		if c.data, err = compileData(t.Data); err != nil {
+			return nil, err
+		}
+	}
+	return c, nil
+}
+
+// Render returns the content of the template for req: its subject, body and structured data, each run over
+// the request's data (or, for a digest, over its members). The body's format is the one it was compiled
+// for, whatever req says.
+func (c *CompiledTemplate) Render(req RenderRequest) (RenderedContent, error) {
 	root := renderRoot(req)
-	subject, err := ExecuteTemplate("subject", t.Subject, root)
+	subject, err := runTemplate("subject", root, c.subject.Execute)
 	if err != nil {
 		return RenderedContent{}, err
 	}
-	body, err := ExecuteTemplate("body", t.Body, root)
+	body, err := runTemplate("body", root, c.body.Execute)
 	if err != nil {
 		return RenderedContent{}, err
 	}
 	var data map[string]any
-	if len(t.Data) > 0 {
-		rendered, err := renderData(t.Data, root)
+	if c.data != nil {
+		rendered, err := renderData(c.data, root)
 		if err != nil {
 			return RenderedContent{}, err
 		}
 		data = rendered.(map[string]any)
 	}
-	return RenderedContent{Subject: subject, Body: body, Data: data, TemplateVersion: t.Version}, nil
+	return RenderedContent{Subject: subject, Body: body, Data: data, TemplateVersion: c.version}, nil
+}
+
+// Render returns the content of t for req, parsing it for this request alone. A caller that renders one
+// template often compiles it (Compile).
+func (t Template) Render(req RenderRequest) (RenderedContent, error) {
+	c, err := t.Compile(req.BodyFormat)
+	if err != nil {
+		return RenderedContent{}, err
+	}
+	return c.Render(req)
 }
 
 // renderRoot is what a template's dot is: the notification's data, or for a digest a list of its
@@ -410,11 +543,41 @@ func renderRoot(req RenderRequest) map[string]any {
 	return map[string]any{"digest": members}
 }
 
-// renderData returns a copy of v with every string run as a template over root.
-func renderData(v any, root map[string]any) (any, error) {
+// compileData returns a copy of v with every string parsed as a template.
+func compileData(v any) (any, error) {
 	switch x := v.(type) {
 	case string:
-		return ExecuteTemplate("data", x, root)
+		return parseTemplate("data", x)
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, e := range x {
+			c, err := compileData(e)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = c
+		}
+		return out, nil
+	case []any:
+		out := make([]any, len(x))
+		for i, e := range x {
+			c, err := compileData(e)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = c
+		}
+		return out, nil
+	default:
+		return v, nil
+	}
+}
+
+// renderData returns a copy of compiled data with every template run over root.
+func renderData(v any, root map[string]any) (any, error) {
+	switch x := v.(type) {
+	case *template.Template:
+		return runTemplate("data", root, x.Execute)
 	case map[string]any:
 		out := make(map[string]any, len(x))
 		for k, e := range x {
@@ -435,8 +598,9 @@ func renderData(v any, root map[string]any) (any, error) {
 			out[i] = r
 		}
 		return out, nil
+	default:
+		return v, nil
 	}
-	return v, nil
 }
 
 // localePattern is a BCP 47 language tag as far as the engine needs it: a language of two or three

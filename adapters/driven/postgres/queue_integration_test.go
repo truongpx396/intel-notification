@@ -542,3 +542,82 @@ func TestCancel(t *testing.T) {
 		}
 	})
 }
+
+// D69. A critical delivery is claimed before an older backlog of the rest, and what is left of the claim
+// goes to the rest, oldest first. The steps follow one queue, so they stay a sequence.
+func TestClaimTakesCriticalWorkBeforeAnOlderBacklog(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	id := ident("w1", "u1")
+	at := func(key string, p domain.Priority, dueIn time.Duration) string {
+		return e.enqueue(row{id: id, notification: e.notification(id, key), shard: 7, channel: "email", priority: p, dueIn: dueIn})
+	}
+	// One critical is older than everything and one newer than everything, so that neither age alone
+	// nor a second look at the same rows can pass for the order asked here.
+	first := at("c-old", domain.PriorityCritical, -5*time.Hour)
+	oldest := at("i-1", domain.PriorityInfo, -4*time.Hour)
+	warning := at("w-1", domain.PriorityWarning, -3*time.Hour)
+	info := at("i-2", domain.PriorityInfo, -2*time.Hour)
+	last := at("c-new", domain.PriorityCritical, -time.Second)
+	at("c-later", domain.PriorityCritical, time.Hour)
+
+	claimed := func(limit int) []string {
+		t.Helper()
+		claims, err := e.s.Claim(t.Context(), 7, limit, lease)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids := make([]string, len(claims))
+		for i, c := range claims {
+			ids[i] = c.Entry.ID
+		}
+		slices.Sort(ids)
+		return ids
+	}
+	sorted := func(ids ...string) []string { slices.Sort(ids); return ids }
+
+	if got, want := claimed(1), []string{first}; !slices.Equal(got, want) {
+		t.Fatalf("a claim of one = %v, want the oldest critical row %v", got, want)
+	}
+	// The same queue again, in one claim with room for more than the critical rows: the oldest critical
+	// row is also the oldest row, so a second part that looked at it again would come up one short.
+	e.lapseLeases(7)
+	if got, want := claimed(3), sorted(first, last, oldest); !slices.Equal(got, want) {
+		t.Fatalf("a claim of three = %v, want both critical rows and the oldest of the rest %v", got, want)
+	}
+	if got, want := claimed(10), sorted(warning, info); !slices.Equal(got, want) {
+		t.Fatalf("a claim of the rest = %v, want %v: what is held and what is not due stay", got, want)
+	}
+}
+
+// D69, D19. A critical row another claimer holds is passed over, not waited for.
+func TestClaimSkipsACriticalRowAnotherClaimerHolds(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	id := ident("w1", "u1")
+	e.enqueue(row{id: id, notification: e.notification(id, "c"), shard: 3, channel: "email", priority: domain.PriorityCritical, dueIn: -time.Second})
+	other := e.enqueue(row{id: id, notification: e.notification(id, "i"), shard: 3, channel: "email", dueIn: -time.Hour})
+
+	tx, err := e.db.Owner.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	rows, err := tx.Query(t.Context(), claimSQL, int16(3), 1, micros(lease))
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err := pgx.CollectRows(rows, scanClaim)
+	if err != nil || len(held) != 1 || held[0].Entry.Priority != domain.PriorityCritical {
+		t.Fatalf("session A claimed %+v (%v), want the critical row", held, err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	claims, err := e.s.Claim(ctx, 3, 10, lease)
+	if err != nil {
+		t.Fatalf("session B blocked on the critical row A holds: %v", err)
+	}
+	if len(claims) != 1 || claims[0].Entry.ID != other {
+		t.Fatalf("session B claimed %+v, want only the other row %s", claims, other)
+	}
+}

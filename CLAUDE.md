@@ -24,7 +24,9 @@ make build             # go build ./...
 make test              # unit tests: -race -shuffle=on, no Docker
 make test-integration  # -tags integration, PostgreSQL 16 via Testcontainers (needs Docker)
 make verify-schema     # migrations + schema assertions on a throwaway PG16 (needs Docker)
-make lint              # golangci-lint v2: depguard boundaries, paralleltest, goimports
+make lint              # golangci-lint v2: depguard boundaries, paralleltest, gosec, goimports
+make vuln              # govulncheck with go.mod's toolchain (needs the network)
+make fuzz              # search the parsers' fuzz targets, FUZZTIME=30s each
 make arch-lint         # go-arch-lint: the hexagon's dependency graph
 make lint-sql          # migration hygiene (BEGIN/COMMIT, header comment, numbering)
 make proto-lint proto-check proto-breaking   # the gRPC proto: buf lint, generated code current, no breaking change (needs buf)
@@ -76,7 +78,8 @@ has the rules):
   (REST, the SSE relay, one-click unsubscribe, provider webhooks, operator routes, health), `grpcserver` and
   `grpcclient` (both stand on `wire`, which maps messages and errors; the client side also holds the host's
   `Directory` callback), `auth` (who is calling: realm interceptors from a producer principal, token verification
-  against each realm's JWKS, operator tokens, `Route` to the engine of the caller's realm) and `natsingest` (the
+  against each realm's JWKS, operator tokens, `Route` to the engine of the caller's realm), `route` (the
+  `Notifier` that sends each call to that engine) and `natsingest` (the
   optional JetStream ingest). `api/proto` is the contract's proto and `api/notifyv1` its committed generated Go:
   edit the proto, then `make proto`.
 - `cmd/notifyd`: the service. It assembles every package above from the environment (`config.go`), builds an engine

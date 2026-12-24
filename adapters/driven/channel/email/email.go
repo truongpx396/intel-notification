@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"net/mail"
 	"strings"
 	"time"
@@ -93,7 +94,6 @@ func (e *SendError) Unwrap() error { return e.Err }
 // Channel sends email through a Mailer.
 type Channel struct {
 	mailer Mailer
-	topics ports.TopicRegistry
 	links  UnsubscribeLinks
 	footer func(link string) string
 }
@@ -124,16 +124,22 @@ func defaultFooter(link string) string {
 		"notification settings. <a href=\"" + html.EscapeString(link) + "\">Unsubscribe</a> from this kind of notification.</p>\n"
 }
 
+// Close releases what the mailer keeps, when it keeps anything: a Mailer that implements io.Closer is
+// closed. The channel is being replaced; a send in progress finishes on its own.
+func (c *Channel) Close() error {
+	if closer, ok := c.mailer.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
+}
+
 // New returns the email channel. A missing port is a wiring mistake and panics,
 // naming every one, so it is found when the host starts and not on the first
 // delivery.
-func New(mailer Mailer, topics ports.TopicRegistry, links UnsubscribeLinks, opts ...Option) *Channel {
+func New(mailer Mailer, links UnsubscribeLinks, opts ...Option) *Channel {
 	var missing []string
 	if mailer == nil {
 		missing = append(missing, "a Mailer")
-	}
-	if topics == nil {
-		missing = append(missing, "a ports.TopicRegistry")
 	}
 	if links == nil {
 		missing = append(missing, "an UnsubscribeLinks")
@@ -141,7 +147,7 @@ func New(mailer Mailer, topics ports.TopicRegistry, links UnsubscribeLinks, opts
 	if len(missing) > 0 {
 		panic("email: New needs " + strings.Join(missing, ", "))
 	}
-	c := &Channel{mailer: mailer, topics: topics, links: links, footer: defaultFooter}
+	c := &Channel{mailer: mailer, links: links, footer: defaultFooter}
 	for _, opt := range opts {
 		opt(c)
 	}
@@ -159,7 +165,7 @@ func (c *Channel) Capabilities() domain.ChannelCapabilities {
 	if level != domain.DedupProvider {
 		window = 0
 	}
-	return domain.ChannelCapabilities{NeedsSubject: true, NeedsAddress: true, Dedup: level, DedupWindow: window}
+	return domain.ChannelCapabilities{NeedsSubject: true, NeedsAddress: true, BodyFormat: domain.FormatHTML, Dedup: level, DedupWindow: window}
 }
 
 // NormalizeAddress implements ports.AddressNormalizer: the domain of an address is
@@ -181,12 +187,11 @@ func normalizeEmail(v string) string {
 
 // Deliver implements ports.Channel.
 //
-// A non-essential topic carries the RFC 8058 one-click headers and a footer with
-// the same link. If the channel cannot learn whether the topic is essential, or
-// cannot make the link, the delivery waits for it as a fault: sending without the
-// headers would be the compliance failure. A topic the registry does not know is
-// treated as non-essential, so uncertainty falls on the side of the unsubscribe
-// link.
+// A delivery that is not essential carries the RFC 8058 one-click headers and a
+// footer with the same link. If the link cannot be made, the delivery waits for it
+// as a fault: sending without the headers would be the compliance failure.
+// Essential is what the dispatcher read of the topic, and false for one it did not
+// find, so uncertainty falls on the side of the unsubscribe link.
 //
 // An address that is not exactly one mailbox is the address's problem and is
 // suppressed before a provider is asked; an empty one is a data fault and is
@@ -204,12 +209,8 @@ func (c *Channel) Deliver(ctx context.Context, d domain.Delivery) (domain.Delive
 		}, nil
 	}
 
-	def, found, err := c.topics.Lookup(ctx, d.Identity.Realm, d.Topic)
-	if err != nil {
-		return domain.DeliveryResult{Outcome: domain.Retry, Detail: "email: look up the topic: " + err.Error()}, nil
-	}
 	m := Mail{To: to, Subject: d.Content.Subject, HTML: d.Content.Body, IdemKey: d.IdemKey}
-	if !found || !def.Essential {
+	if !d.Essential {
 		link, err := c.links.For(ctx, d)
 		if err != nil {
 			return domain.DeliveryResult{Outcome: domain.Retry, Detail: "email: make the unsubscribe link: " + err.Error()}, nil

@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -346,9 +348,9 @@ func TestPoisonIsToldToOperatorsOnTheRealmsDLQSubject(t *testing.T) {
 	w.ingest.Handle(t.Context(), w.msg(subjectFor("alpha", tenant), []byte("garbage")))
 	w.pub.mu.Lock()
 	defer w.pub.mu.Unlock()
-	payload, ok := w.pub.sent["notify.ingest.dlq.alpha"]
+	payload, ok := w.pub.sent["notify.dlq.alpha"]
 	if !ok || len(w.pub.sent) != 1 {
-		t.Fatalf("published to %v, want notify.ingest.dlq.alpha", w.pub.sent)
+		t.Fatalf("published to %v, want notify.dlq.alpha, which is not under the subjects the ingest reads", w.pub.sent)
 	}
 	var dlq struct{ Subject, Reason, Body string }
 	if err := json.Unmarshal(payload, &dlq); err != nil || dlq.Body != "garbage" || dlq.Subject != subjectFor("alpha", tenant) || dlq.Reason == "" {
@@ -358,8 +360,7 @@ func TestPoisonIsToldToOperatorsOnTheRealmsDLQSubject(t *testing.T) {
 
 // A subject that names no realm cannot be parked (a dead letter has a realm) or announced (the DLQ subject is
 // the realm's). A credential bound to a realm cannot have published it, so it is a mis-configuration: it is
-// terminated, so it stops being redelivered, and reported to the operator through the error handler. "dlq" is
-// not a realm an ingest serves: its subjects are where poison is told.
+// terminated, so it stops being redelivered, and reported to the operator through the error handler.
 func TestAMessageOfNoRealmIsTerminatedAndReportedNotParked(t *testing.T) {
 	t.Parallel()
 	token := domain.TenantToken(tenant)
@@ -367,7 +368,6 @@ func TestAMessageOfNoRealmIsTerminatedAndReportedNotParked(t *testing.T) {
 		"notify.ingest.Not_A_Realm." + token,
 		"notify.ingest.alpha", "notify.ingest.alpha." + token + ".extra", "notify.ingest", "",
 		"other.prefix.alpha." + token,
-		"notify.ingest.dlq.alpha",
 	} {
 		t.Run(subject, func(t *testing.T) {
 			t.Parallel()
@@ -473,22 +473,163 @@ func TestAPoisonMessageDoesNotBlockTheNext(t *testing.T) {
 	}
 }
 
+// fakeConsumer delivers its messages from a goroutine of its own, one at a time, as the client does: a
+// handler that does not return holds back the messages behind it. stops is closed when the consumption
+// is told to stop.
 type fakeConsumer struct {
 	msgs  []jetstream.Msg
 	stops chan struct{}
+	opts  []jetstream.PullConsumeOpt
 }
 
-type fakeConsume struct{ closed chan struct{} }
+type fakeConsume struct {
+	once          *sync.Once
+	stop, stopped chan struct{}
+	stops         chan struct{}
+}
 
-func (f fakeConsume) Stop()                   { close(f.closed) }
-func (f fakeConsume) Drain()                  { close(f.closed) }
-func (f fakeConsume) Closed() <-chan struct{} { return f.closed }
+func (f fakeConsume) Stop() {
+	f.once.Do(func() {
+		close(f.stop)
+		close(f.stops)
+	})
+}
+func (f fakeConsume) Drain()                  { f.Stop() }
+func (f fakeConsume) Closed() <-chan struct{} { return f.stopped }
 
-func (c *fakeConsumer) Consume(h jetstream.MessageHandler, _ ...jetstream.PullConsumeOpt) (jetstream.ConsumeContext, error) {
-	for _, m := range c.msgs {
-		h(m)
+func (c *fakeConsumer) Consume(h jetstream.MessageHandler, opts ...jetstream.PullConsumeOpt) (jetstream.ConsumeContext, error) {
+	c.opts = opts
+	cc := fakeConsume{once: &sync.Once{}, stop: make(chan struct{}), stopped: make(chan struct{}), stops: c.stops}
+	go func() {
+		defer close(cc.stopped)
+		for _, m := range c.msgs {
+			select {
+			case <-cc.stop:
+				return
+			default:
+			}
+			h(m)
+		}
+		<-cc.stop
+	}()
+	return cc, nil
+}
+
+// numbered is n messages of different keys for realm alpha.
+func (w *world) numbered(n int) []jetstream.Msg {
+	var out []jetstream.Msg
+	for i := range n {
+		m := w.msg(subjectFor("alpha", tenant), body(func(p map[string]any) { p["idem_key"] = fmt.Sprintf("k%d", i) }))
+		m.seq = uint64(i + 1) //nolint:gosec // a small index
+		out = append(out, m)
 	}
-	return fakeConsume{closed: c.stops}, nil
+	return out
+}
+
+func (l *log) count(what string) (n int) {
+	for _, e := range l.all() {
+		if e == what {
+			n++
+		}
+	}
+	return n
+}
+
+// R-16: a Notify is several database round trips, so messages are handled together, as many as there are
+// workers and no more. Order is not a contract: each message is idempotent on its own key.
+func TestRunHandlesAsManyMessagesAtOnceAsItHasWorkers(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		w := newWorld(t, natsingest.WithWorkers(3))
+		release := make(chan struct{})
+		var inFlight atomic.Int32
+		w.alpha.OnNotify = func(context.Context, domain.Notification) (domain.Receipt, error) {
+			inFlight.Add(1)
+			defer inFlight.Add(-1)
+			<-release
+			return domain.Receipt{NotificationID: "n1", Applied: true}, nil
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		c := &fakeConsumer{msgs: w.numbered(5), stops: make(chan struct{})}
+		go func() { done <- w.ingest.Run(ctx, c) }()
+
+		synctest.Wait()
+		if got := inFlight.Load(); got != 3 {
+			t.Errorf("%d messages in flight, want 3: one for each worker", got)
+		}
+		close(release)
+		synctest.Wait()
+		if got := w.log.count("ack"); got != 5 {
+			t.Errorf("%d messages acknowledged, want all 5", got)
+		}
+		cancel()
+		<-done
+	})
+}
+
+// A shutdown waits for what is in flight to be settled, so a commit that was made is acknowledged and not
+// redelivered for nothing.
+func TestRunReturnsOnlyOnceTheMessagesInFlightAreSettled(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		w := newWorld(t, natsingest.WithWorkers(2))
+		release := make(chan struct{})
+		w.alpha.OnNotify = func(context.Context, domain.Notification) (domain.Receipt, error) {
+			<-release
+			return domain.Receipt{NotificationID: "n1", Applied: true}, nil
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		c := &fakeConsumer{msgs: w.numbered(4), stops: make(chan struct{})}
+		go func() { done <- w.ingest.Run(ctx, c) }()
+		synctest.Wait()
+
+		cancel()
+		synctest.Wait()
+		returned := false
+		select {
+		case <-done:
+			returned = true
+			t.Error("Run returned with messages in flight")
+		default:
+		}
+		close(release)
+		if !returned {
+			if err := <-done; err != nil {
+				t.Errorf("Run = %v", err)
+			}
+		}
+		synctest.Wait()
+		if got := w.log.count("ack"); got != 2 {
+			t.Errorf("%d messages acknowledged, want the 2 that were in flight and none taken after the shutdown", got)
+		}
+	})
+}
+
+// The client is told to hold no more messages than the workers can soon take: a message that waits in its
+// buffer is one whose acknowledgement wait is running.
+func TestRunTakesNoMoreFromTheServerThanItsWorkersCanSoonUse(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		w := newWorld(t, natsingest.WithWorkers(3))
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		c := &fakeConsumer{stops: make(chan struct{})}
+		go func() { done <- w.ingest.Run(ctx, c) }()
+		synctest.Wait()
+		cancel()
+		<-done
+		var most jetstream.PullMaxMessages
+		for _, o := range c.opts {
+			if m, ok := o.(jetstream.PullMaxMessages); ok {
+				most = m
+			}
+		}
+		if most != 6 {
+			t.Fatalf("PullMaxMessages = %d, want 6, twice the workers", most)
+		}
+	})
 }
 
 func TestRunConsumesUntilTheContextEnds(t *testing.T) {
@@ -519,5 +660,40 @@ func TestRunConsumesUntilTheContextEnds(t *testing.T) {
 	case <-c.stops:
 	default:
 		t.Fatal("the consumption was not stopped")
+	}
+}
+
+// D35. A body that names a tenant and a recipient is recorded under them, however else it is
+// wrong, so that erasing the recipient finds it. One that names only part, or nothing, is
+// recorded under no one.
+func TestPoisonIsRecordedUnderWhoTheBodyNames(t *testing.T) {
+	t.Parallel()
+	w1, u1 := domain.Tenant{Kind: "workspace", ID: "w1"}, domain.Recipient{Kind: "user", ID: "u1"}
+	cases := []struct {
+		name      string
+		data      []byte
+		tenant    domain.Tenant
+		recipient domain.Recipient
+	}{
+		{"no idem_key", body(func(m map[string]any) { delete(m, "idem_key") }), w1, u1},
+		{"a field of the wrong type", body(func(m map[string]any) { m["data"] = "not an object" }), w1, u1},
+		{"no recipient", body(func(m map[string]any) { delete(m, "recipient") }), domain.Tenant{}, domain.Recipient{}},
+		{"an empty tenant id", body(func(m map[string]any) { m["tenant"] = map[string]string{"kind": "workspace", "id": ""} }), domain.Tenant{}, domain.Recipient{}},
+		{"not JSON", []byte(`{"recipient":{"kind":"user","id":"u1"`), domain.Tenant{}, domain.Recipient{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			w := newWorld(t)
+			w.ingest.Handle(t.Context(), w.msg(subjectFor("alpha", tenant), tc.data))
+			w.sink.mu.Lock()
+			defer w.sink.mu.Unlock()
+			if len(w.sink.rows) != 1 {
+				t.Fatalf("%d dead letters, want 1", len(w.sink.rows))
+			}
+			if got := w.sink.rows[0]; got.Tenant != tc.tenant || got.Recipient != tc.recipient {
+				t.Errorf("recorded under %+v / %+v, want %+v / %+v", got.Tenant, got.Recipient, tc.tenant, tc.recipient)
+			}
+		})
 	}
 }

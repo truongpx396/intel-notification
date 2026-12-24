@@ -35,6 +35,7 @@ message Receipt {
   bool applied = 2;
   repeated string channels = 3;
   bool inbox_visible = 4;
+  bool content_mismatch = 5;                   // a replay that says something else: none of it is delivered
 }
 message NotifyBatchRequest  { repeated Notification notifications = 1; }   // <= 500, each independent
 message NotifyBatchResponse { repeated Receipt receipts = 1; repeated string errors = 2; }
@@ -51,7 +52,7 @@ message BroadcastRequest {
   map<string, string> payload = 9;
   string idem_key = 10;                        // REQUIRED
 }
-message BroadcastReceipt { string broadcast_id = 1; bool applied = 2; }
+message BroadcastReceipt { string broadcast_id = 1; bool applied = 2; bool content_mismatch = 3; }
 
 message NotificationRef { Tenant tenant = 1; Recipient recipient = 2; string idem_key = 3; }
 message CancelReceipt   { bool matched = 1; int32 canceled = 2; int32 in_flight = 3; }

@@ -248,6 +248,7 @@ func TestFirstPrincipalUsesTheFirstThatFindsCredentials(t *testing.T) {
 	if got, err := auth.FirstPrincipal(none, named("second"), named("third"))(context.Background()); err != nil || got != "second" {
 		t.Errorf("= %q, %v, want second", got, err)
 	}
+	//nolint:gocritic // dupOption: twice the same func is the case, since neither has a credential
 	if got, err := auth.FirstPrincipal(none, none)(context.Background()); !errors.Is(err, auth.ErrNoCredentials) || got != "" {
 		t.Errorf("= %q, %v, want ErrNoCredentials", got, err)
 	}
@@ -255,3 +256,47 @@ func TestFirstPrincipalUsesTheFirstThatFindsCredentials(t *testing.T) {
 		t.Errorf("= %q, %v, want the bad credential's own error: it must not be papered over by the next func", got, err)
 	}
 }
+
+// R-07. A health check comes from a balancer, which is no producer: the services named public are answered
+// with no credentials and no realm, and no other, however its name begins.
+func TestAPublicServiceIsAnsweredWithoutAPrincipalOrARealm(t *testing.T) {
+	t.Parallel()
+	unary, stream := auth.RealmInterceptors(bindings(t), principalFrom, auth.WithPublicServices("grpc.health.v1.Health"))
+	cases := []struct {
+		method string
+		want   bool
+	}{
+		{"/grpc.health.v1.Health/Check", true},
+		{"/grpc.health.v1.HealthX/Check", false},
+		{"/notify.v1.Notifier/Notify", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.method, func(t *testing.T) {
+			t.Parallel()
+			reached := false
+			_, err := unary(context.Background(), nil, &grpc.UnaryServerInfo{FullMethod: tc.method}, func(ctx context.Context, _ any) (any, error) {
+				reached = true
+				if _, ok := auth.RealmFrom(ctx); ok {
+					t.Error("a call with no principal has a realm")
+				}
+				return nil, nil
+			})
+			if reached != tc.want || (err == nil) != tc.want {
+				t.Errorf("unary: reached=%v err=%v, want reached=%v", reached, err, tc.want)
+			}
+			reached = false
+			err = stream(nil, plainStream{}, &grpc.StreamServerInfo{FullMethod: tc.method}, func(any, grpc.ServerStream) error {
+				reached = true
+				return nil
+			})
+			if reached != tc.want || (err == nil) != tc.want {
+				t.Errorf("stream: reached=%v err=%v, want reached=%v", reached, err, tc.want)
+			}
+		})
+	}
+}
+
+// plainStream is a stream that carries no credentials.
+type plainStream struct{ grpc.ServerStream }
+
+func (plainStream) Context() context.Context { return context.Background() }

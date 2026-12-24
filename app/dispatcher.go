@@ -25,7 +25,20 @@ const (
 	// context that outlives the worker's shutdown, so a delivery that was sent is
 	// recorded, and this keeps a database that has hung from holding the worker.
 	recordTimeout = 30 * time.Second
+
+	// maxRecordMargin is the most of a lease kept back from the send for recording its
+	// outcome while the lease is still held.
+	maxRecordMargin = 30 * time.Second
+
+	// The wait before a lost listener is asked for again doubles from listenRetryFloor to
+	// listenRetryCeiling. A session that held for the ceiling starts it over.
+	listenRetryFloor   = 100 * time.Millisecond
+	listenRetryCeiling = 30 * time.Second
 )
+
+// sendBudget is how long a claim's work, its send included, may take: the lease less a
+// fifth of it, or maxRecordMargin when that is less.
+func sendBudget(lease time.Duration) time.Duration { return lease - min(lease/5, maxRecordMargin) }
 
 // Dispatcher is the worker: ports.Dispatcher over the queue, the store and the
 // channels. It claims deliveries and runs each through the nine steps in
@@ -39,11 +52,14 @@ const (
 // sent, because a worker that dies on every attempt never reaches the place where a
 // failed one is counted.
 //
-// A claimed batch is handled concurrently, one goroutine per claim, because the lease
-// of the whole batch runs from the claim: handled one by one, a batch of 100 slow
+// What is claimed is handled concurrently, one goroutine per claim, because the lease
+// of a whole batch runs from the claim: handled one by one, a batch of 100 slow
 // sends outlives ClaimLease although no single send does, and the later deliveries are
-// re-driven while the first worker is still going to send them. ClaimLease need only
-// exceed one send.
+// re-driven while the first worker is still going to send them. Run claims no more than
+// Config.DispatchConcurrency allows, so what is claimed is being worked on. Each claim's
+// work, its send included, runs under a deadline short of the lease (sendBudget), so a
+// send that would outlive the lease is cancelled and recorded as a retry while the lease
+// is held, and never re-driven while it is still going.
 type Dispatcher struct {
 	cfg          notify.Config
 	channels     ports.ChannelRegistry
@@ -133,33 +149,48 @@ func (d *Dispatcher) Wake() {
 	}
 }
 
-// Run implements ports.Dispatcher. It makes a pass over every shard, then waits, and
-// returns nil when ctx ends.
+// Run implements ports.Dispatcher. It claims from each shard in turn, as many
+// deliveries as its workers are free to take, and hands each to one of
+// Config.DispatchConcurrency workers. It returns nil when ctx ends and the deliveries
+// in flight have ended.
 //
-// The wait is adaptive (D22): none after a pass that filled a batch, since more is
-// waiting; the floor after a pass that found some; and, after one that found nothing,
-// a wait that doubles from the floor up to Config.PollInterval. A wake, or a signal
-// from the listener, ends the wait at once and starts the doubling again. A pass is
-// one claim per shard, so a shard with a deep backlog does not hold the others back.
+// A delivery that takes long holds its own worker and nothing else: a claim is made as
+// soon as any worker is free, and never for more than are free, so a claim's lease is
+// not spent waiting for one.
 //
-// Run is one loop. More throughput is more loops, in this process or another:
-// claims are SKIP LOCKED leases, so any number may run side by side (D19).
+// The wait between passes is adaptive (D22): none after a claim that returned all it
+// asked for, since more is waiting; the floor after a pass that found some; and, after
+// one that found nothing, a wait that doubles from the floor up to Config.PollInterval.
+// A wake, or a signal from the listener, ends the wait at once and starts the doubling
+// again. A listener that is lost is asked for again, and the dispatcher polls until it
+// listens. A pass is one claim per shard, so a shard with a deep backlog does not hold the
+// others back. A write that fails makes the pass count as idle, so a database that
+// cannot record is not drained into leases.
+//
+// Run is one claimer. More throughput is more workers, or more processes: claims are
+// SKIP LOCKED leases, so any number may run side by side (D19).
 func (d *Dispatcher) Run(ctx context.Context) error {
-	var signals <-chan struct{}
 	if d.cfg.ListenNotify {
-		ch, err := d.listener.Listen(ctx)
-		if err != nil {
-			d.report(fmt.Errorf("listen for commits: %w; polling alone", err))
-		} else {
-			signals = ch
-		}
+		stopListening := d.listenForCommits(ctx)
+		defer stopListening()
 	}
+
+	pool := newWorkers(d.cfg.DispatchConcurrency, d.report)
+	defer pool.drain() // in flight is finished and recorded before Run returns
 
 	ceiling := d.cfg.PollInterval
 	floor := min(pollFloor, ceiling)
 	interval := floor
 	for ctx.Err() == nil {
-		worked, full := d.pass(ctx)
+		select {
+		case <-pool.broken:
+			return nil // drain raises it
+		default:
+		}
+		worked, full := d.pass(ctx, pool)
+		if pool.failing.Load() {
+			worked, full = false, false
+		}
 		var wait time.Duration
 		switch {
 		case full:
@@ -174,51 +205,131 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 		}
 
 		timer := time.NewTimer(wait)
-	waiting:
-		for {
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return nil
-			case <-timer.C:
-				break waiting
-			case <-d.wake:
-				interval = floor
-				timer.Stop()
-				break waiting
-			case _, open := <-signals:
-				if !open {
-					signals = nil // a nil channel is never ready: no spinning on a closed one
-					d.report(errors.New("the listener for commits has ended; polling alone"))
-					continue waiting
-				}
-				interval = floor
-				timer.Stop()
-				break waiting
-			}
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-pool.broken:
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		case <-d.wake:
+			interval = floor
+			timer.Stop()
 		}
 	}
 	return nil
 }
 
-// pass drains one batch from every shard, starting at a random one so that workers
-// started together do not all contend for the same shard first. It reports whether
-// any shard had work and whether any filled its batch.
-func (d *Dispatcher) pass(ctx context.Context) (worked, full bool) {
+// listenForCommits wakes the dispatcher whenever another session committed work (D22),
+// until the returned function is called or ctx ends. The first session is open before it
+// returns, so a commit made after the first pass began is heard. One that cannot be had is
+// reported here, and asked for again like one that was lost.
+func (d *Dispatcher) listenForCommits(ctx context.Context) (stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	signals, err := d.listener.Listen(ctx)
+	if err != nil {
+		signals = nil
+		d.report(fmt.Errorf("listen for commits: %w; polling alone until it can", err))
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.keepListening(ctx, signals)
+	}()
+	return func() { cancel(); <-done }
+}
+
+// keepListening forwards the session's signals as wakes and, when there is no session,
+// asks for one with a growing wait. A loss is reported once: the tries that follow it say
+// nothing. signals is nil when there is no session.
+func (d *Dispatcher) keepListening(ctx context.Context, signals <-chan struct{}) {
+	wait := listenRetryFloor
+	for ctx.Err() == nil {
+		if signals != nil {
+			opened := time.Now()
+			d.forwardWakes(ctx, signals)
+			signals = nil
+			if ctx.Err() != nil {
+				return
+			}
+			d.report(errors.New("the listener for commits has ended; polling alone until it can listen again"))
+			if time.Since(opened) >= listenRetryCeiling {
+				wait = listenRetryFloor
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		wait = min(2*wait, listenRetryCeiling)
+
+		ch, err := d.listener.Listen(ctx)
+		if err == nil {
+			signals = ch
+			d.Wake() // for what was committed while nothing listened
+		}
+	}
+}
+
+// forwardWakes wakes the dispatcher for each signal, until the session ends or ctx does.
+func (d *Dispatcher) forwardWakes(ctx context.Context, signals <-chan struct{}) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, open := <-signals:
+			if !open {
+				return
+			}
+			d.Wake()
+		}
+	}
+}
+
+// pass claims once from every shard, starting at a random one so that workers started
+// together do not all contend for the same shard first, each claim for as many as are
+// free to handle. It reports whether any shard had work and whether any returned all it
+// was asked for.
+func (d *Dispatcher) pass(ctx context.Context, pool *workers) (worked, full bool) {
 	shards := d.cfg.Shards
 	start := int(d.rnd()*float64(shards)) % shards
+	topics := &topicCache{registry: d.topics}
 	for i := range shards {
 		if ctx.Err() != nil {
 			return worked, full
 		}
-		n, err := d.Drain(ctx, domain.Shard((start+i)%shards), d.cfg.ClaimBatch)
+		n, ok := pool.take(ctx, d.cfg.ClaimBatch)
+		if !ok {
+			return worked, full
+		}
+		claims, deadline, err := d.claim(ctx, domain.Shard((start+i)%shards), n) //nolint:gosec // G115: Validate caps Shards at domain.MaxShards
 		if err != nil && ctx.Err() == nil {
 			d.report(err)
 		}
-		worked = worked || n > 0
-		full = full || n >= d.cfg.ClaimBatch
+		pool.release(n - len(claims))
+		for _, c := range claims {
+			pool.start(func() error { return d.handle(ctx, topics, c, deadline) })
+		}
+		worked = worked || len(claims) > 0
+		full = full || len(claims) >= n
 	}
 	return worked, full
+}
+
+// claim takes up to max deliveries from the shard, with the deadline their work has.
+func (d *Dispatcher) claim(ctx context.Context, shard domain.Shard, max int) ([]domain.Claim, time.Time, error) {
+	start := d.clock.Now()
+	claims, err := d.queue.Claim(ctx, shard, max, d.cfg.ClaimLease)
+	d.observe(domain.MetricClaimDuration, d.clock.Now().Sub(start), nil)
+	// The lease runs from the claim, so the budget is counted from before it was made.
+	deadline := start.Add(sendBudget(d.cfg.ClaimLease))
+	if err != nil {
+		return nil, deadline, fmt.Errorf("drain shard %d: %w", shard, err)
+	}
+	return claims, deadline, nil
 }
 
 // Drain implements ports.Dispatcher. It claims up to max deliveries from the shard
@@ -234,9 +345,9 @@ func (d *Dispatcher) Drain(ctx context.Context, shard domain.Shard, max int) (in
 	if shard < 0 || max < 1 {
 		return 0, fmt.Errorf("drain: shard %d and batch %d: a shard is not negative and a batch has at least one delivery", shard, max)
 	}
-	claims, err := d.queue.Claim(ctx, shard, max, d.cfg.ClaimLease)
+	claims, deadline, err := d.claim(ctx, shard, max)
 	if err != nil {
-		return 0, fmt.Errorf("drain shard %d: %w", shard, err)
+		return 0, err
 	}
 	if len(claims) == 0 {
 		return 0, nil
@@ -263,7 +374,7 @@ func (d *Dispatcher) Drain(ctx context.Context, shard domain.Shard, max int) (in
 					}
 				}
 			}()
-			err := d.handle(ctx, topics, c)
+			err := d.handle(ctx, topics, c, deadline)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -280,10 +391,15 @@ func (d *Dispatcher) Drain(ctx context.Context, shard domain.Shard, max int) (in
 	return handled, errors.Join(errs...)
 }
 
-// handle runs one claim through the nine steps. It returns an error only for a write
-// that failed, which leaves the claim to lapse; a lost lease, a retry and every
+// handle runs one claim through the nine steps, its work bounded by deadline and not
+// cancelled by the worker's own context: a shutdown stops the claiming of more, and a send
+// already made or about to be made finishes and is recorded, because cutting it off could
+// not take back what the provider may already have received. It returns an error only for a
+// write that failed, which leaves the claim to lapse; a lost lease, a retry and every
 // ending are outcomes, not errors.
-func (d *Dispatcher) handle(ctx context.Context, topics *topicCache, c domain.Claim) error {
+func (d *Dispatcher) handle(ctx context.Context, topics *topicCache, c domain.Claim, deadline time.Time) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deadline.Sub(d.clock.Now()))
+	defer cancel()
 	e := c.Entry
 	d.reach(ctx, domain.StepClaim)
 
@@ -336,6 +452,18 @@ func (d *Dispatcher) handle(ctx context.Context, topics *topicCache, c domain.Cl
 		return d.exhausted(ctx, topics, c, key, resetAt)
 	}
 
+	// The unit just taken is the provider's answer's (D63): it stays spent when the send ends
+	// on one, and goes back when this attempt sends nothing or is to be made again. A take
+	// that failed counted nothing.
+	answered := false
+	if qerr == nil {
+		defer func() {
+			if !answered {
+				d.refund(ctx, key, resetAt)
+			}
+		}()
+	}
+
 	// 6. Render, in the address's locale.
 	d.reach(ctx, domain.StepRender)
 	def, known, err := topics.lookup(ctx, e.Identity.Realm, e.Topic)
@@ -343,7 +471,7 @@ func (d *Dispatcher) handle(ctx context.Context, topics *topicCache, c domain.Cl
 		return d.fail(ctx, c, 0, "topic: "+err.Error())
 	}
 	req := domain.RenderRequest{Realm: e.Identity.Realm, Tenant: e.Identity.Tenant, Topic: e.Topic,
-		Channel: e.Channel, Locale: addr.Locale, Digest: members}
+		Channel: e.Channel, Locale: addr.Locale, Digest: members, BodyFormat: caps.BodyFormat}
 	if known {
 		req.TemplateRef = def.TemplateRef
 	}
@@ -362,6 +490,9 @@ func (d *Dispatcher) handle(ctx context.Context, topics *topicCache, c domain.Cl
 			return d.finish(ctx, c, domain.OutcomeRejected, "", "no template, and the notification carries no fallback copy: "+err.Error())
 		}
 		content = domain.RenderedContent{Subject: n.Title, Body: n.Body}
+		if caps.BodyFormat == domain.FormatHTML {
+			content.Body = domain.HTMLFromText(n.Body)
+		}
 	default:
 		return d.fail(ctx, c, 0, "render: "+err.Error())
 	}
@@ -371,12 +502,17 @@ func (d *Dispatcher) handle(ctx context.Context, topics *topicCache, c domain.Cl
 		ID: e.ID, IdemKey: domain.DeliveryIdemKey(e.Identity, idemKeyOf(n), e.DigestID, e.Channel, addressKey),
 		Identity: e.Identity, NotificationID: e.NotificationID, DigestID: e.DigestID, Topic: e.Topic,
 		Digest: members, Channel: e.Channel, Address: addr, Content: content, Attempt: e.Attempts,
+		Essential: known && def.Essential,
 	}
 	if n != nil {
 		delivery.Notification = *n
 	}
 	d.reach(ctx, domain.StepDeliver)
+	if ctx.Err() != nil {
+		return d.fail(ctx, c, 0, "the claim's send budget was spent before it could be sent")
+	}
 	res, derr := guarded(d, "channel "+string(e.Channel), func() (domain.DeliveryResult, error) { return ch.Deliver(ctx, delivery) })
+	answered = derr == nil && (res.Outcome == domain.Delivered || res.Outcome == domain.Suppressed || res.Outcome == domain.Rejected)
 
 	// 8. Record.
 	d.reach(ctx, domain.StepRecord)
@@ -489,6 +625,17 @@ func (d *Dispatcher) exhausted(ctx context.Context, topics *topicCache, c domain
 	return nil
 }
 
+// refund gives a unit of budget back. A counter that cannot take it leaves the tenant one
+// short until the window ends, which is reported and no more: quota may be wrong by that
+// much (D5), and the delivery's outcome does not wait for it.
+func (d *Dispatcher) refund(ctx context.Context, key domain.QuotaKey, resetAt time.Time) {
+	rctx, cancel := d.recordCtx(ctx)
+	defer cancel()
+	if err := d.quota.refund(rctx, key, resetAt); err != nil {
+		d.report(fmt.Errorf("refund the quota of %s on %s: %w", key.Tenant.ID, key.Channel, err))
+	}
+}
+
 // record is step 8: what a channel's answer means for the delivery.
 func (d *Dispatcher) record(ctx context.Context, c domain.Claim, caps domain.ChannelCapabilities, ch ports.Channel,
 	addr domain.Address, res domain.DeliveryResult, derr error) error {
@@ -566,6 +713,7 @@ func (d *Dispatcher) finish(ctx context.Context, c domain.Claim, outcome domain.
 	if !d.fenced(ctx, c, ok) {
 		return nil
 	}
+	d.countDelivery(c, string(outcome))
 	if f.Disposition.DeadLetter {
 		d.count(domain.MetricDeadLetter, map[string]string{
 			domain.LabelChannel: string(c.Entry.Channel), domain.LabelReason: string(outcome)})
@@ -587,7 +735,9 @@ func (d *Dispatcher) fail(ctx context.Context, c domain.Claim, retryAfter time.D
 	if err != nil {
 		return fmt.Errorf("retry %s: %w", c.Entry.ID, err)
 	}
-	d.fenced(ctx, c, ok)
+	if d.fenced(ctx, c, ok) {
+		d.countDelivery(c, domain.OutcomeRetry)
+	}
 	return nil
 }
 
@@ -612,6 +762,17 @@ func (d *Dispatcher) recordCtx(ctx context.Context) (context.Context, context.Ca
 func (d *Dispatcher) reach(ctx context.Context, step domain.DispatchStep) {
 	if d.steps != nil {
 		d.steps.Reach(ctx, step)
+	}
+}
+
+func (d *Dispatcher) countDelivery(c domain.Claim, outcome string) {
+	d.count(domain.MetricDeliveries, map[string]string{domain.LabelChannel: string(c.Entry.Channel), domain.LabelOutcome: outcome})
+}
+
+// observe records a duration, when the Metrics can hold one.
+func (d *Dispatcher) observe(name string, took time.Duration, labels map[string]string) {
+	if t, ok := d.metrics.(ports.TimedMetrics); ok {
+		t.Observe(name, took, labels)
 	}
 }
 

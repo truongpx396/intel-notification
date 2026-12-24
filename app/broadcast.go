@@ -178,7 +178,8 @@ func (e *BroadcastExpander) expandPage(ctx context.Context, job *domain.Broadcas
 	}
 
 	req := job.Request
-	items := make([]domain.PageItem, 0, len(recipients))
+	ids := make([]domain.Identity, 0, len(recipients))
+	ns := make([]domain.Notification, 0, len(recipients))
 	skipped := 0
 	for _, r := range recipients {
 		// What an AudienceResolver returns is the host's. A recipient with an empty
@@ -194,11 +195,15 @@ func (e *BroadcastExpander) expandPage(ctx context.Context, job *domain.Broadcas
 			Data: req.Data, Title: req.Title, Body: req.Body, Payload: req.Payload,
 			IdemKey: domain.BroadcastMemberKey(req.IdemKey, r),
 		}
-		planned, err := e.planner.Plan(ctx, n.Identity(job.Realm), n)
-		if err != nil {
-			return nil, "", false, fmt.Errorf("plan broadcast %s for %s/%s: %w", job.ID, r.Kind, r.ID, err)
-		}
-		items = append(items, domain.PageItem{Notification: planned.Notification, Plan: planned.Plan})
+		ids, ns = append(ids, n.Identity(job.Realm)), append(ns, n)
+	}
+	planned, err := e.planner.planPage(ctx, job.Realm, req.Topic, ids, ns)
+	if err != nil {
+		return nil, "", false, fmt.Errorf("plan broadcast %s, page at cursor %q: %w", job.ID, job.Cursor, err)
+	}
+	items := make([]domain.PageItem, len(planned))
+	for i, p := range planned {
+		items[i] = domain.PageItem{Notification: p.Notification, Plan: p.Plan}
 	}
 	if skipped > 0 {
 		e.onError(fmt.Errorf("broadcast %s, page at cursor %q: skipped %d recipient(s) with an empty kind or id: %w",
@@ -208,13 +213,15 @@ func (e *BroadcastExpander) expandPage(ctx context.Context, job *domain.Broadcas
 }
 
 // resolve returns the recipients of the page at job's cursor, the cursor of the next, and
-// whether this is the last page. An inline list is paged here, by offset, and its last page
+// whether this is the last page. A broadcast with no audience is its inline list, paged here, by offset, and its last page
 // is the one that reaches the end of the list. An audience is the resolver's, whose empty
 // next cursor is the end. A resolver that hands back the cursor it was given with a page
 // would be asked for that page for ever, so it is a fault.
 func (e *BroadcastExpander) resolve(ctx context.Context, job *domain.BroadcastJob) (recipients []domain.Recipient, next string, done bool, err error) {
 	req := job.Request
-	if len(req.Recipients) > 0 {
+	// By what it names, not by how many are left: an inline list an erasure emptied is still
+	// a list, and it is complete (D35).
+	if req.Audience == "" {
 		offset := 0
 		if job.Cursor != "" {
 			n, err := strconv.Atoi(job.Cursor)

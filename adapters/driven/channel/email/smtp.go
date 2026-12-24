@@ -156,7 +156,7 @@ func (s *SMTP) deliver(ctx context.Context, to string, msg []byte) error {
 	}
 	if s.auth != nil {
 		if err := c.Auth(s.auth); err != nil {
-			return classifySMTP("AUTH", err)
+			return classifyAuth(err)
 		}
 	}
 	if err := c.Mail(s.from.Address); err != nil {
@@ -196,6 +196,16 @@ func classifySMTP(stage string, err error) error {
 		return fmt.Errorf("email: smtp %s: %w", stage, err)
 	}
 	return &SendError{Kind: smtpKind(stage, te), Err: fmt.Errorf("smtp %s: %w", stage, err)}
+}
+
+// classifyAuth keeps the relay's status and drops its words: a relay may quote the line it was sent,
+// and that line holds the credential, which must reach no error, log or delivery history.
+func classifyAuth(err error) error {
+	var te *textproto.Error
+	if errors.As(err, &te) {
+		err = &textproto.Error{Code: te.Code, Msg: "the relay refused the credential (its reply is not repeated, as it may quote it)"}
+	}
+	return classifySMTP("AUTH", err)
 }
 
 func smtpKind(stage string, te *textproto.Error) ErrorKind {
