@@ -522,6 +522,27 @@ SELECT idem_key FROM notify_idem
  ORDER BY idem_key COLLATE "C"
  LIMIT $7`
 
+// QueueDepth implements ports.Maintenance. The queue holds pending work only, so this stays
+// cheap while the dispatcher keeps up, and it is read once a preflight and not per delivery.
+func (s *Store) QueueDepth(ctx context.Context) (map[domain.Shard]int64, error) {
+	rows, err := s.pool.Query(ctx, `SELECT shard, count(*) FROM notification_outbox GROUP BY shard`)
+	if err != nil {
+		return nil, fmt.Errorf("queue depth: %w", err)
+	}
+	depth := map[domain.Shard]int64{}
+	var (
+		shard   int
+		waiting int64
+	)
+	if _, err := pgx.ForEachRow(rows, []any{&shard, &waiting}, func() error {
+		depth[domain.Shard(shard)] = waiting
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("queue depth: %w", err)
+	}
+	return depth, nil
+}
+
 // IdemKeys implements ports.Maintenance. notify_idem is a worker-only table with no
 // recipient policy, so nothing but the identity predicate bounds the read to one recipient
 // (TestIdemKeys fails without it). The scope is set all the same, as Erase sets it, so the

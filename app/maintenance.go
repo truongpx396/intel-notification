@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -377,6 +378,20 @@ func (m *Maintenance) expire(ctx context.Context, lease func() (bool, error),
 	return nil
 }
 
+// gaugeQueueDepth sets the depth of every shard, so one that drained reads zero and not
+// what it last held. A depth that cannot be read is reported and leaves the last reading:
+// it is a gauge, and not a condition the preflight judges.
+func (m *Maintenance) gaugeQueueDepth(ctx context.Context, g ports.GaugeMetrics) {
+	depth, err := m.store.QueueDepth(ctx)
+	if err != nil {
+		m.onError(fmt.Errorf("read the queue depth: %w", err))
+		return
+	}
+	for shard := range m.cfg.Shards {
+		g.Gauge(domain.MetricQueueDepth, float64(depth[domain.Shard(shard)]), map[string]string{domain.LabelShard: strconv.Itoa(shard)})
+	}
+}
+
 // inc counts an alarm, when there is anything to count it.
 func (m *Maintenance) inc(name string, labels map[string]string) {
 	if m.metrics != nil {
@@ -425,6 +440,7 @@ func (m *Maintenance) Preflight(ctx context.Context) ([]domain.PreflightWarning,
 	if g, ok := m.metrics.(ports.GaugeMetrics); ok {
 		g.Gauge(domain.MetricDBOldestXminAge, c.OldestTransactionAge.Seconds(), nil)
 		g.Gauge(domain.MetricDBCheckpointsRequested, float64(c.CheckpointsRequested), nil)
+		m.gaugeQueueDepth(ctx, g)
 	}
 	warnings := domain.AssessDatabase(c, rate, m.limits)
 	for _, w := range warnings {

@@ -234,7 +234,9 @@ func (d *Dispatcher) Drain(ctx context.Context, shard domain.Shard, max int) (in
 	if shard < 0 || max < 1 {
 		return 0, fmt.Errorf("drain: shard %d and batch %d: a shard is not negative and a batch has at least one delivery", shard, max)
 	}
+	start := d.clock.Now()
 	claims, err := d.queue.Claim(ctx, shard, max, d.cfg.ClaimLease)
+	d.observe(domain.MetricClaimDuration, d.clock.Now().Sub(start), nil)
 	if err != nil {
 		return 0, fmt.Errorf("drain shard %d: %w", shard, err)
 	}
@@ -566,6 +568,7 @@ func (d *Dispatcher) finish(ctx context.Context, c domain.Claim, outcome domain.
 	if !d.fenced(ctx, c, ok) {
 		return nil
 	}
+	d.countDelivery(c, string(outcome))
 	if f.Disposition.DeadLetter {
 		d.count(domain.MetricDeadLetter, map[string]string{
 			domain.LabelChannel: string(c.Entry.Channel), domain.LabelReason: string(outcome)})
@@ -587,7 +590,9 @@ func (d *Dispatcher) fail(ctx context.Context, c domain.Claim, retryAfter time.D
 	if err != nil {
 		return fmt.Errorf("retry %s: %w", c.Entry.ID, err)
 	}
-	d.fenced(ctx, c, ok)
+	if d.fenced(ctx, c, ok) {
+		d.countDelivery(c, domain.OutcomeRetry)
+	}
 	return nil
 }
 
@@ -612,6 +617,17 @@ func (d *Dispatcher) recordCtx(ctx context.Context) (context.Context, context.Ca
 func (d *Dispatcher) reach(ctx context.Context, step domain.DispatchStep) {
 	if d.steps != nil {
 		d.steps.Reach(ctx, step)
+	}
+}
+
+func (d *Dispatcher) countDelivery(c domain.Claim, outcome string) {
+	d.count(domain.MetricDeliveries, map[string]string{domain.LabelChannel: string(c.Entry.Channel), domain.LabelOutcome: outcome})
+}
+
+// observe records a duration, when the Metrics can hold one.
+func (d *Dispatcher) observe(name string, took time.Duration, labels map[string]string) {
+	if t, ok := d.metrics.(ports.TimedMetrics); ok {
+		t.Observe(name, took, labels)
 	}
 }
 

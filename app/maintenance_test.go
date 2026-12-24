@@ -83,6 +83,8 @@ type maintStore struct {
 	conditions []domain.DatabaseConditions // read in order, the last one again and again
 	reads      int
 	condErr    error
+	depth      map[domain.Shard]int64
+	depthErr   error
 }
 
 func newMaintStore(now func() time.Time) *maintStore {
@@ -190,6 +192,13 @@ func (s *maintStore) DatabaseConditions(context.Context) (domain.DatabaseConditi
 		return maintHealthy(), nil
 	}
 	return s.conditions[min(s.reads, len(s.conditions))-1], nil
+}
+
+func (s *maintStore) QueueDepth(context.Context) (map[domain.Shard]int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.record(maintCall{op: "queue_depth"})
+	return s.depth, s.depthErr
 }
 
 func (s *maintStore) log() []maintCall {
@@ -1187,9 +1196,7 @@ func TestPreflightSetsTheQueueDepthOfEveryShard(t *testing.T) {
 	t.Parallel()
 	f := newMaintFx()
 	f.cfg.Shards = 3
-	c := maintHealthy()
-	c.QueueDepth = map[domain.Shard]int64{0: 4, 2: 1}
-	f.store.conditions = []domain.DatabaseConditions{c}
+	f.store.depth = map[domain.Shard]int64{0: 4, 2: 1}
 	m := f.build(t, "me")
 
 	if _, err := m.Preflight(t.Context()); err != nil {
@@ -1199,5 +1206,25 @@ func TestPreflightSetsTheQueueDepthOfEveryShard(t *testing.T) {
 		if got, ok := f.metrics.GaugeWith(domain.MetricQueueDepth, map[string]string{domain.LabelShard: shard}); !ok || got != want {
 			t.Errorf("queue depth of shard %s = %v, %v, want %v", shard, got, ok, want)
 		}
+	}
+}
+
+// A depth that cannot be read is a fault of its own: it is reported, and the preflight
+// still judges the conditions.
+func TestAQueueDepthThatCannotBeReadDoesNotFailThePreflight(t *testing.T) {
+	t.Parallel()
+	f := newMaintFx()
+	c := maintHealthy()
+	c.IdleInTransactionTimeout = 0
+	f.store.conditions = []domain.DatabaseConditions{c}
+	f.store.depthErr = errors.New("permission denied")
+	m := f.build(t, "me")
+
+	warnings, err := m.Preflight(t.Context())
+	if err != nil || len(warnings) == 0 {
+		t.Fatalf("Preflight = %v, %v, want the warnings of the conditions", warnings, err)
+	}
+	if errs := f.errs.all(); len(errs) != 1 || !strings.Contains(errs[0].Error(), "queue depth") {
+		t.Errorf("reported = %v, want the depth fault", errs)
 	}
 }

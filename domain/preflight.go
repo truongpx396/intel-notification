@@ -10,10 +10,6 @@ import (
 // (NR-037, D38). It is a reading, not a verdict. What counts as a problem is
 // [AssessDatabase]'s, so the rule is one place and a test can drive it with no database.
 type DatabaseConditions struct {
-	// QueueDepth is the deliveries waiting in the queue, per shard. A shard with none
-	// is absent.
-	QueueDepth map[Shard]int64
-
 	// At is the database's own clock when the reading was taken. Ages and rates are
 	// measured against it, never against the host's, so a skewed host clock cannot
 	// make a transaction look old.

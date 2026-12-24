@@ -167,6 +167,12 @@ type Maintenance interface {
 	// vacuum, the WAL written and the checkpoints taken. It judges none of it
 	// (domain.AssessDatabase does), and a condition it cannot read is a fault to return.
 	DatabaseConditions(ctx context.Context) (domain.DatabaseConditions, error)
+
+	// QueueDepth is the deliveries waiting in the queue, per shard, for the gauge a
+	// backlog is watched by (domain.MetricQueueDepth). A shard with none is absent. It is
+	// a read of its own, so that a role that cannot read the queue still gets its
+	// database's conditions.
+	QueueDepth(ctx context.Context) (map[domain.Shard]int64, error)
 }
 
 // Store is the persist and read path: what Notify writes and what a claim

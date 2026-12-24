@@ -1049,9 +1049,9 @@ func TestDatabaseConditionsCountsTheWALAndTheCheckpointsItsWritesCause(t *testin
 	}
 }
 
-// R-02: the queue's depth is read per shard with the conditions, for the gauge an operator
-// watches a backlog by. A shard with nothing waiting is absent.
-func TestDatabaseConditionsReadsTheQueueDepthPerShard(t *testing.T) {
+// R-02: the queue's depth is read per shard, for the gauge an operator watches a backlog by.
+// A shard with nothing waiting is absent.
+func TestQueueDepthIsReadPerShard(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 	for _, shard := range []int{4, 4, 1} {
@@ -1061,12 +1061,12 @@ VALUES (gen_random_uuid(), 'aisat', 'workspace', 'w1', 'user', 'u1', 't', 'email
 			t.Fatal(err)
 		}
 	}
-	c, err := e.storeWith().DatabaseConditions(t.Context())
+	depth, err := e.storeWith().QueueDepth(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := map[domain.Shard]int64{1: 1, 4: 2}
-	if !maps.Equal(c.QueueDepth, want) {
-		t.Fatalf("QueueDepth = %v, want %v", c.QueueDepth, want)
+	if !maps.Equal(depth, want) {
+		t.Fatalf("QueueDepth = %v, want %v", depth, want)
 	}
 }
