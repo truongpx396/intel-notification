@@ -453,6 +453,19 @@ func ExecuteHTMLTemplate(name, body string, data any) (string, error) {
 	return runTemplate(name, data, t.Execute)
 }
 
+// CompiledTemplate is a Template parsed once for one body format.
+type CompiledTemplate struct{}
+
+// Compile parses t for bodies of format.
+func (t Template) Compile(BodyFormat) (*CompiledTemplate, error) {
+	return nil, errors.New("not compiled")
+}
+
+// Render renders the compiled template.
+func (c *CompiledTemplate) Render(RenderRequest) (RenderedContent, error) {
+	return RenderedContent{}, errors.New("not compiled")
+}
+
 // Render returns the content of t for req: its subject and body, and its structured data, each string
 // run as a template over the request's data (or, for a digest, over its members). A body for an HTML
 // channel (req.BodyFormat) escapes what the data carries; the subject and the data are not markup.

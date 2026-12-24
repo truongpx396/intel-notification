@@ -173,7 +173,7 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (*Service, error) 
 	if err != nil {
 		return nil, err
 	}
-	mgr := providers.NewManager(pg.Providers, resolver, providerFactories(pg.Topics, links))
+	mgr := providers.NewManager(pg.Providers, resolver, providerFactories(links))
 	mgr.Register(inapp.New(stream))
 	if err := mgr.Reload(ctx); err != nil {
 		return nil, err
@@ -390,7 +390,7 @@ func (s *Service) unsubscribe(ctx context.Context, resolver ports.SecretResolver
 
 // providerFactories is what each provider name in channel_providers builds. A new provider is a factory
 // here and a row there, and nothing in fan-out, persistence or preferences knows its name (NR-016).
-func providerFactories(topics ports.TopicRegistry, links email.UnsubscribeLinks) map[string]providers.Factory {
+func providerFactories(links email.UnsubscribeLinks) map[string]providers.Factory {
 	needLinks := func() error {
 		if links == nil {
 			return errors.New("no unsubscribe link can be made: set NOTIFY_UNSUBSCRIBE_KEYS and NOTIFY_PUBLIC_URL")
@@ -412,7 +412,7 @@ func providerFactories(topics ports.TopicRegistry, links email.UnsubscribeLinks)
 			if err != nil {
 				return nil, err
 			}
-			return email.New(mailer, topics, links), nil
+			return email.New(mailer, links), nil
 		},
 		"resend": func(sp providers.Spec) (ports.Channel, error) {
 			if err := needLinks(); err != nil {
@@ -426,7 +426,7 @@ func providerFactories(topics ports.TopicRegistry, links email.UnsubscribeLinks)
 			if err != nil {
 				return nil, err
 			}
-			return email.New(mailer, topics, links), nil
+			return email.New(mailer, links), nil
 		},
 		"webhook": func(sp providers.Spec) (ports.Channel, error) {
 			return webhook.New(sp.Secret)

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -87,5 +88,68 @@ func TestReadingAPagesPreferencesCostsAFewRoundTrips(t *testing.T) {
 	}
 	if got := count.n.Load(); got > 10 {
 		t.Fatalf("two reads of 20 recipients took %d round trips, want at most 10", got)
+	}
+}
+
+// R-19: a render within the template TTL asks the database nothing, and an activation through the same store is
+// seen by the next render; one made by another process is seen once the TTL passes.
+func TestTheRendererKeepsTheActiveVersionForItsTTL(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	const realm = domain.Realm("aisat")
+	version := func(store *Templates, body string) {
+		t.Helper()
+		tpl, err := store.PutTemplate(t.Context(), realm, domain.Template{Ref: "r", Channel: "email", Locale: "en", Body: body})
+		if err == nil {
+			_, err = store.ActivateTemplate(t.Context(), realm, domain.TemplateVersion{Ref: "r", Channel: "email", Locale: "en", Version: tpl.Version})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	other := NewTemplates(e.db.Owner)
+	version(other, "first {{ .n }}")
+	pool, count := e.traced()
+	templates := NewTemplates(pool, WithClock(e.clock), WithTemplateTTL(10*time.Second))
+	render := func(want string) {
+		t.Helper()
+		got, err := templates.Render(t.Context(), domain.RenderRequest{Realm: realm, Topic: "r", Channel: "email", Locale: "en", BodyFormat: domain.FormatHTML, Data: map[string]any{"n": 1}})
+		if err != nil || got.Body != want {
+			t.Fatalf("Render = %q, %v, want %q", got.Body, err, want)
+		}
+	}
+	render("first 1")
+	asked := count.n.Load()
+	render("first 1")
+	render("first 1")
+	if got := count.n.Load() - asked; got != 0 {
+		t.Fatalf("two renders within the TTL took %d round trips, want none", got)
+	}
+	version(templates, "second {{ .n }}")
+	render("second 1")
+	version(other, "third {{ .n }}")
+	render("second 1")
+	e.clock.Advance(10 * time.Second)
+	render("third 1")
+}
+
+// Without a TTL the renderer asks every time, so what another process activates is seen at once.
+func TestTheRendererWithoutATTLSeesAnActivationAtOnce(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	const realm = domain.Realm("aisat")
+	templates, other := NewTemplates(e.db.Owner), NewTemplates(e.db.Owner)
+	for i, body := range []string{"first", "second"} {
+		tpl, err := other.PutTemplate(t.Context(), realm, domain.Template{Ref: "r", Channel: "email", Locale: "en", Body: body})
+		if err == nil {
+			_, err = other.ActivateTemplate(t.Context(), realm, domain.TemplateVersion{Ref: "r", Channel: "email", Locale: "en", Version: tpl.Version})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := templates.Render(t.Context(), domain.RenderRequest{Realm: realm, Topic: "r", Channel: "email", Locale: "en"})
+		if err != nil || got.Body != body {
+			t.Fatalf("render %d = %q, %v, want %q", i, got.Body, err, body)
+		}
 	}
 }

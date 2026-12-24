@@ -166,7 +166,7 @@ func TestEmailChannelWithSignedLinksCarriesAVerifiableToken(t *testing.T) {
 	t.Parallel()
 	links, _ := newLinks(t, "https://notify.example.test")
 	mailer := &fakeMailer{}
-	ch := email.New(mailer, topics(), links)
+	ch := email.New(mailer, links)
 	d := delivery(optional, "S", "<p>B</p>")
 	if r, err := ch.Deliver(t.Context(), d); err != nil || r.Outcome != domain.Delivered {
 		t.Fatalf("Deliver = %+v, %v", r, err)

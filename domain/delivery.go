@@ -19,6 +19,8 @@ type Delivery struct {
 	Address        Address
 	Content        RenderedContent
 	Attempt        int
+	// Essential is the topic's: a channel adds no unsubscribe affordance to it (NR-015).
+	Essential bool
 }
 
 // Outcome is what a channel reports for one send. It is not a [TerminalOutcome]:

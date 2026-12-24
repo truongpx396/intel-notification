@@ -41,6 +41,16 @@ func TestTemplatesRunTheRendererContract(t *testing.T) {
 	})
 }
 
+// R-19: with the active version kept, the renderer still keeps every promise of the contract.
+func TestTemplatesWithATTLRunTheRendererContract(t *testing.T) {
+	t.Parallel()
+	notifytest.TemplateRendererContract(t, func(t *testing.T) notifytest.TemplatesWorld {
+		t.Helper()
+		templates := postgres.NewTemplates(pgtest.New(t).Owner, postgres.WithDefaultLocale("en"), postgres.WithTemplateTTL(time.Hour))
+		return notifytest.TemplatesWorld{Renderer: templates, Writer: templates, DefaultLocale: "en"}
+	})
+}
+
 func TestAddressesRunTheBookContract(t *testing.T) {
 	t.Parallel()
 	notifytest.AddressBookContract(t, func(t *testing.T) notifytest.AddressesWorld {

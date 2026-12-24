@@ -94,7 +94,6 @@ func (e *SendError) Unwrap() error { return e.Err }
 // Channel sends email through a Mailer.
 type Channel struct {
 	mailer Mailer
-	topics ports.TopicRegistry
 	links  UnsubscribeLinks
 	footer func(link string) string
 }
@@ -137,13 +136,10 @@ func (c *Channel) Close() error {
 // New returns the email channel. A missing port is a wiring mistake and panics,
 // naming every one, so it is found when the host starts and not on the first
 // delivery.
-func New(mailer Mailer, topics ports.TopicRegistry, links UnsubscribeLinks, opts ...Option) *Channel {
+func New(mailer Mailer, links UnsubscribeLinks, opts ...Option) *Channel {
 	var missing []string
 	if mailer == nil {
 		missing = append(missing, "a Mailer")
-	}
-	if topics == nil {
-		missing = append(missing, "a ports.TopicRegistry")
 	}
 	if links == nil {
 		missing = append(missing, "an UnsubscribeLinks")
@@ -151,7 +147,7 @@ func New(mailer Mailer, topics ports.TopicRegistry, links UnsubscribeLinks, opts
 	if len(missing) > 0 {
 		panic("email: New needs " + strings.Join(missing, ", "))
 	}
-	c := &Channel{mailer: mailer, topics: topics, links: links, footer: defaultFooter}
+	c := &Channel{mailer: mailer, links: links, footer: defaultFooter}
 	for _, opt := range opts {
 		opt(c)
 	}
@@ -214,12 +210,8 @@ func (c *Channel) Deliver(ctx context.Context, d domain.Delivery) (domain.Delive
 		}, nil
 	}
 
-	def, found, err := c.topics.Lookup(ctx, d.Identity.Realm, d.Topic)
-	if err != nil {
-		return domain.DeliveryResult{Outcome: domain.Retry, Detail: "email: look up the topic: " + err.Error()}, nil
-	}
 	m := Mail{To: to, Subject: d.Content.Subject, HTML: d.Content.Body, IdemKey: d.IdemKey}
-	if !found || !def.Essential {
+	{
 		link, err := c.links.For(ctx, d)
 		if err != nil {
 			return domain.DeliveryResult{Outcome: domain.Retry, Detail: "email: make the unsubscribe link: " + err.Error()}, nil

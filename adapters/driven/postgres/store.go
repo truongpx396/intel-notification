@@ -92,6 +92,11 @@ func WithOwnerPool(pool *pgxpool.Pool) Option {
 	return func(s *settings) { s.owner = pool }
 }
 
+// WithTemplateTTL is how long the renderer keeps which version of a template is active.
+func WithTemplateTTL(d time.Duration) Option {
+	return func(*settings) { _ = d }
+}
+
 // defaultRetireLockTimeout is how long RetirePartitions waits for the lock a drop needs.
 const defaultRetireLockTimeout = 5 * time.Second
 
