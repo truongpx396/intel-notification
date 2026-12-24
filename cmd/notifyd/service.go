@@ -713,6 +713,15 @@ func (s *Service) ingest(ctx context.Context, notifiers map[domain.Realm]ports.N
 	}); err != nil {
 		return fmt.Errorf("the ingest stream: %w", err)
 	}
+	// The dead-letter copies have a stream of their own, so no ingest consumer can be given one, and what an
+	// operator has not read is kept as long as a message that was not ingested (a copy is not erasable: it
+	// ends with the stream's MaxAge).
+	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+		Name: "NOTIFY_DLQ", Subjects: []string{natsingest.DLQPrefix + ".>"}, Replicas: s.cfg.NATSReplicas,
+		Storage: jetstream.FileStorage, Retention: jetstream.LimitsPolicy, MaxAge: 7 * 24 * time.Hour,
+	}); err != nil {
+		return fmt.Errorf("the dead-letter stream: %w", err)
+	}
 	const maxDeliver = 10
 	for realm, notifier := range notifiers {
 		consumer, err := js.CreateOrUpdateConsumer(ctx, stream, jetstream.ConsumerConfig{
@@ -724,6 +733,7 @@ func (s *Service) ingest(ctx context.Context, notifiers map[domain.Realm]ports.N
 		}
 		in := natsingest.New(map[domain.Realm]ports.Notifier{realm: notifier}, sink, js,
 			natsingest.WithMaxDeliver(maxDeliver),
+			natsingest.WithWorkers(s.cfg.NATSConcurrency),
 			natsingest.WithErrorHandler(func(err error) { s.log.Warn("ingest", "realm", string(realm), "event", err.Error()) }))
 		s.loops = append(s.loops, namedLoop{"nats ingest " + string(realm), func(ctx context.Context) error { return in.Run(ctx, consumer) }})
 	}

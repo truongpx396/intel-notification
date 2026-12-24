@@ -1901,6 +1901,13 @@ by restoring the stub (`retire-stub`), because the tests were written while Dock
 | 2026-12-24 | R-15 | Preferences are read under each recipient's own scope | every read is under the first's | Killed by `TestPreferencesRunTheStoreContract` | `prefscontract.go: ResolveMany = ..., Resolve = ...` |
 | 2026-12-24 | R-15 | Schedules are read under each recipient's own scope | every read is under the first's | Killed by `TestPreferencesRunTheStoreContract` | `prefscontract.go: ScheduleMany = ..., Schedule = ...` |
 | 2026-12-24 | R-15 | Each recipient gets their own tenant's defaults | every one gets the first tenant's | Killed by `TestPreferencesRunTheStoreContract` | `prefscontract.go: ResolveMany = ..., Resolve = ...` |
+| 2026-12-24 | R-16 | No more messages are handled at once than there are workers | the pool is a hundred times the size | Killed by `TestRunHandlesAsManyMessagesAtOnceAsItHasWorkers` | `natsingest_test.go: 5 messages in flight, want 3: one for each worker` |
+| 2026-12-24 | R-16 | Messages are handled together | each is handled before the next is taken | Killed by `TestRunHandlesAsManyMessagesAtOnceAsItHasWorkers` | `natsingest_test.go: 1 messages in flight, want 3: one for each worker` |
+| 2026-12-24 | R-16 | `Run` returns only when what is in flight is settled | the workers are not waited for | Killed by `TestRunReturnsOnlyOnceTheMessagesInFlightAreSettled` | `natsingest_test.go: Run returned with messages in flight` |
+| 2026-12-24 | R-16 | The client buffers no more than twice the workers | it buffers 500 | Killed by `TestRunTakesNoMoreFromTheServerThanItsWorkersCanSoonUse` | `natsingest_test.go: PullMaxMessages = 500, want 6, twice the workers` |
+| 2026-12-24 | R-16 | A dead-letter copy is not under the ingest subjects | the DLQ is `notify.ingest.dlq` again | Killed by `TestPoisonIsToldToOperatorsOnTheRealmsDLQSubject` | `natsingest_test.go: published to map[notify.ingest.dlq.alpha:...], want notify.dlq.alpha` |
+| 2026-12-24 | R-16 | An ingest concurrency of nothing is refused | zero is accepted | Killed by `TestTheIngestConcurrencyIsConfigurable` | `config_test.go: err = <nil>, want NOTIFY_INGEST_CONCURRENCY refused` |
+| 2026-12-24 | R-16 | The service gives the dead letters a stream | the stream takes other subjects | Killed by `TestTheServiceIngestsFromJetStreamInTheRealmOfTheSubject` | `service_integration_test.go: NOTIFY_DLQ holds 0 messages, want 1` |
 
 **Stage 11 (T048–T052), how the rows above were made.** Each row was run: the change was made to the committed file, the
 named suite run, the failure read, and the file restored. A row marked **SURVIVED** is a gap that was found and closed (and has a

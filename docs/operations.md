@@ -284,7 +284,7 @@ average, which understates a burst; give it a few minutes.
 `POST /admin/erasure {tenant, recipient}` — or `Catalog.Erase` in service mode — removes the recipient
 from every table in one transaction and returns the rows removed per table (for `notification_broadcasts`,
 the broadcasts whose inline list was rewritten). Poison the bus recorded under them goes with it; the copy on
-`notify.ingest.dlq.<realm>` does not, and expires with the stream. `erasure_requests` records it
+`notify.dlq.<realm>` does not, and expires with its stream (`NOTIFY_DLQ`, seven days). `erasure_requests` records it
 by the hash of the identity. Suppressions are kept by design: they hold address hashes, and removing them
 would resume sending to someone who complained. The pre-check's Redis entries for the recipient's idempotency
 keys are forgotten first, before the rows they mirror are erased, so a producer retrying a key is not told it

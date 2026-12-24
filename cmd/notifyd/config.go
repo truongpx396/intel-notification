@@ -10,6 +10,7 @@ import (
 
 	notify "github.com/truongpx396/intel-notification"
 	"github.com/truongpx396/intel-notification/adapters/driving/httpapi"
+	"github.com/truongpx396/intel-notification/adapters/driving/natsingest"
 	"github.com/truongpx396/intel-notification/domain"
 )
 
@@ -200,8 +201,12 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	if c.MaxStreamsPerRecipient <= 0 {
 		bad("NOTIFY_MAX_STREAMS_PER_RECIPIENT", "must be positive")
 	}
-	c.NATSReplicas = 1
+	c.NATSReplicas, c.NATSConcurrency = 1, natsingest.DefaultWorkers
 	num("NOTIFY_INGEST_REPLICAS", &c.NATSReplicas)
+	num("NOTIFY_INGEST_CONCURRENCY", &c.NATSConcurrency)
+	if c.NATSConcurrency < 1 {
+		bad("NOTIFY_INGEST_CONCURRENCY", "must be positive")
+	}
 	if c.NATSReplicas < 1 || c.NATSReplicas > 5 {
 		bad("NOTIFY_INGEST_REPLICAS", "%d is not between 1 and 5", c.NATSReplicas)
 	}

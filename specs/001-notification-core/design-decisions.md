@@ -1685,11 +1685,15 @@ that is acknowledged like a success. The realm is the subject's and a realm in t
 subject's tenant token must name the payload's tenant. A message that can never succeed (no `idem_key`, not a
 notification, an empty tenant or recipient, a tenant the subject does not name, a topic nobody registered, a
 refusal of the engine's) is **recorded** as a `dead_letters` row with source `bus` and reason `poison`, **told** to
-operators on `notify.ingest.dlq.<realm>`, and only then **terminated**; so a table or a subject that is down is a
+operators on `notify.dlq.<realm>` (a stream of its own, `NOTIFY_DLQ`, so that no ingest consumer can be handed a copy),
+and only then **terminated**; so a table or a subject that is down is a
 redelivery and nothing is ever terminated unrecorded. A transient failure is redelivered until `MaxDeliver` and is
 then poison. A shutdown mid-message settles nothing. A subject that names no realm is terminated and reported,
 because there is nothing to park it under. The stream is replicated (R3) for the durability NS-003 asks of an
-ingest bus, and one replica is for development.
+ingest bus, and one replica is for development. Each realm's ingest handles `NOTIFY_INGEST_CONCURRENCY` messages at
+once and takes no more than twice that from the server: a `Notify` is several round trips, so one at a time a realm took
+a hundred or two a second however many were waiting. Order is not kept, and nothing needs it: each message is
+idempotent on its own key.
 
 **Alternative.** Acknowledge on receipt, and retry in the adapter.
 
