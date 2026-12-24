@@ -137,6 +137,8 @@ type noteFx struct {
 	pre    *recPreCheck
 	noPre  bool
 	waker  ports.Waker // nil: the Notifier wakes no dispatcher
+
+	metrics ports.Metrics // nil: nothing is counted
 }
 
 func newNoteFx(t *testing.T) *noteFx {
@@ -171,7 +173,7 @@ func (f *noteFx) build() *app.Notifier {
 	if !f.noPre {
 		d.PreCheck = f.pre
 	}
-	d.Waker = f.waker
+	d.Waker, d.Metrics = f.waker, f.metrics
 	n, err := app.NewNotifier(f.cfg, d)
 	if err != nil {
 		f.t.Fatalf("NewNotifier: %v", err)

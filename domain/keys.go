@@ -67,6 +67,23 @@ func PreCheckKey(id Identity, idemKey string) string {
 			id.Recipient.Kind, id.Recipient.ID, idemKey))
 }
 
+// ContentFingerprint stands for what a notification says, so that a replay of its
+// key can be told from the same key used for something else (D68).
+func ContentFingerprint(n Notification) string {
+	return ""
+}
+
+// PreCheckEntry is what the pre-check remembers under a PreCheckKey.
+func PreCheckEntry(notificationID, fingerprint string) string {
+	return notificationID
+}
+
+// ParsePreCheckEntry is the reverse of PreCheckEntry. An entry that carries no
+// fingerprint yields "".
+func ParsePreCheckEntry(entry string) (notificationID, fingerprint string) {
+	return entry, ""
+}
+
 // StreamKey is the live nudge channel for one identity (D16). The braces are a
 // Redis Cluster hash tag, so sharded pub/sub keeps one recipient on one slot.
 func StreamKey(id Identity) string {

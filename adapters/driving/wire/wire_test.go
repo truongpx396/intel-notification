@@ -370,3 +370,16 @@ func reasonOf(st *status.Status) string {
 	}
 	return ""
 }
+
+// D68: a remote producer learns that its key was spent on something else, as a library host does.
+func TestAContentMismatchCrossesTheWire(t *testing.T) {
+	t.Parallel()
+	r := domain.Receipt{NotificationID: "n1", IdemKey: "k1", ContentMismatch: true}
+	if got := wire.ReceiptFromProto(wire.ReceiptToProto(r), "k1"); !got.ContentMismatch {
+		t.Errorf("receipt came back as %+v, want the mismatch", got)
+	}
+	b := domain.BroadcastReceipt{BroadcastID: "b1", ContentMismatch: true}
+	if got := wire.BroadcastReceiptFromProto(wire.BroadcastReceiptToProto(b)); got != b {
+		t.Errorf("broadcast receipt came back as %+v, want %+v", got, b)
+	}
+}

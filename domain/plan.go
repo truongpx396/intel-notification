@@ -39,5 +39,9 @@ type Receipt struct {
 	IdemKey        string
 	Applied        bool
 	InboxVisible   bool
-	Deliveries     []PlannedDelivery // what was planned on first apply; empty on a replay
+	// ContentMismatch is true on a replay whose content is not what the key was
+	// accepted for: nothing of this call's notification was written, and none of it
+	// will be delivered. A producer that sees it is reusing a key (D68).
+	ContentMismatch bool
+	Deliveries      []PlannedDelivery // what was planned on first apply; empty on a replay
 }

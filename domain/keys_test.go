@@ -31,6 +31,12 @@ func TestDerivedKeys(t *testing.T) {
 			"f0072fa3f1ee37a2e7c239330a27dc874f5d80b52732d40e27fcc3eae00dae7c"},
 		{"PreCheckKey", func() string { return PreCheckKey(u1, "invoice:42:overdue") },
 			"notify:applied:aisat:2006f991ca0e66c48051540129023c7fc5c3f7f77455b4f8a3b70bade98c8df1"},
+		// sha256 of Canonical("content", topic, title, body, data as JSON with sorted keys, payload
+		// the same), from Python's hashlib.
+		{"ContentFingerprint", func() string {
+			return ContentFingerprint(Notification{Topic: "invoice.overdue", Title: "Overdue", Body: "Pay now",
+				Data: map[string]any{"currency": "EUR", "amount": 42}, Payload: map[string]string{"invoice_id": "42"}})
+		}, "706248ecc9d7dee6a1673923afd5d8abded104515dcaff40313b7514ff60b1d4"},
 		{"StreamKey", func() string { return StreamKey(u1) },
 			"notify:inbox:{f0072fa3f1ee37a2e7c239330a27dc874f5d80b52732d40e27fcc3eae00dae7c}"},
 		// sha256 of "5:aisat,9:workspace,2:w1,5:email", and the Unix seconds of the window's

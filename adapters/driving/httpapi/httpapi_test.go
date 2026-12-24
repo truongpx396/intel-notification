@@ -1503,3 +1503,19 @@ func TestReadyzDoesNotWaitForACheckThatIgnoresItsDeadline(t *testing.T) {
 		t.Fatal("the probe waited for a check that ignores its deadline")
 	}
 }
+
+// D68.
+func TestABroadcastReplayThatSaysSomethingElseIsAnsweredAsOne(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.notifier.OnBroadcast = func(context.Context, domain.BroadcastRequest) (domain.BroadcastReceipt, error) {
+		return domain.BroadcastReceipt{BroadcastID: "b-7", ContentMismatch: true}, nil
+	}
+	rec := f.do("POST", "/admin/notifications/broadcast", "operator-secret",
+		`{"tenant":{"kind":"workspace","id":"w1"},"recipients":[{"kind":"user","id":"u1"}],"topic":"release_notes","idem_key":"release:1.2"}`)
+	var got map[string]any
+	decode(t, rec, &got)
+	if rec.Code != http.StatusAccepted || got["applied"] != false || got["content_mismatch"] != true {
+		t.Errorf("status %d body %s, want 202, not applied, and the mismatch said", rec.Code, rec.Body.String())
+	}
+}

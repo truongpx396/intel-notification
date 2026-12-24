@@ -268,13 +268,14 @@ func (x *Notification) GetAttributes() map[string]string {
 }
 
 type Receipt struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	NotificationId string                 `protobuf:"bytes,1,opt,name=notification_id,json=notificationId,proto3" json:"notification_id,omitempty"`
-	Applied        bool                   `protobuf:"varint,2,opt,name=applied,proto3" json:"applied,omitempty"`
-	Channels       []string               `protobuf:"bytes,3,rep,name=channels,proto3" json:"channels,omitempty"`
-	InboxVisible   bool                   `protobuf:"varint,4,opt,name=inbox_visible,json=inboxVisible,proto3" json:"inbox_visible,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	NotificationId  string                 `protobuf:"bytes,1,opt,name=notification_id,json=notificationId,proto3" json:"notification_id,omitempty"`
+	Applied         bool                   `protobuf:"varint,2,opt,name=applied,proto3" json:"applied,omitempty"`
+	Channels        []string               `protobuf:"bytes,3,rep,name=channels,proto3" json:"channels,omitempty"`
+	InboxVisible    bool                   `protobuf:"varint,4,opt,name=inbox_visible,json=inboxVisible,proto3" json:"inbox_visible,omitempty"`
+	ContentMismatch bool                   `protobuf:"varint,5,opt,name=content_mismatch,json=contentMismatch,proto3" json:"content_mismatch,omitempty"` // a replay that says something else: none of it is delivered
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *Receipt) Reset() {
@@ -331,6 +332,13 @@ func (x *Receipt) GetChannels() []string {
 func (x *Receipt) GetInboxVisible() bool {
 	if x != nil {
 		return x.InboxVisible
+	}
+	return false
+}
+
+func (x *Receipt) GetContentMismatch() bool {
+	if x != nil {
+		return x.ContentMismatch
 	}
 	return false
 }
@@ -622,11 +630,12 @@ func (*BroadcastRequest_Audience) isBroadcastRequest_Source() {}
 func (*BroadcastRequest_Recipients) isBroadcastRequest_Source() {}
 
 type BroadcastReceipt struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	BroadcastId   string                 `protobuf:"bytes,1,opt,name=broadcast_id,json=broadcastId,proto3" json:"broadcast_id,omitempty"`
-	Applied       bool                   `protobuf:"varint,2,opt,name=applied,proto3" json:"applied,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	BroadcastId     string                 `protobuf:"bytes,1,opt,name=broadcast_id,json=broadcastId,proto3" json:"broadcast_id,omitempty"`
+	Applied         bool                   `protobuf:"varint,2,opt,name=applied,proto3" json:"applied,omitempty"`
+	ContentMismatch bool                   `protobuf:"varint,3,opt,name=content_mismatch,json=contentMismatch,proto3" json:"content_mismatch,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *BroadcastReceipt) Reset() {
@@ -669,6 +678,13 @@ func (x *BroadcastReceipt) GetBroadcastId() string {
 func (x *BroadcastReceipt) GetApplied() bool {
 	if x != nil {
 		return x.Applied
+	}
+	return false
+}
+
+func (x *BroadcastReceipt) GetContentMismatch() bool {
+	if x != nil {
+		return x.ContentMismatch
 	}
 	return false
 }
@@ -1668,12 +1684,13 @@ const file_notify_v1_notify_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a=\n" +
 	"\x0fAttributesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x8d\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xb8\x01\n" +
 	"\aReceipt\x12'\n" +
 	"\x0fnotification_id\x18\x01 \x01(\tR\x0enotificationId\x12\x18\n" +
 	"\aapplied\x18\x02 \x01(\bR\aapplied\x12\x1a\n" +
 	"\bchannels\x18\x03 \x03(\tR\bchannels\x12#\n" +
-	"\rinbox_visible\x18\x04 \x01(\bR\finboxVisible\"S\n" +
+	"\rinbox_visible\x18\x04 \x01(\bR\finboxVisible\x12)\n" +
+	"\x10content_mismatch\x18\x05 \x01(\bR\x0fcontentMismatch\"S\n" +
 	"\x12NotifyBatchRequest\x12=\n" +
 	"\rnotifications\x18\x01 \x03(\v2\x17.notify.v1.NotificationR\rnotifications\"]\n" +
 	"\x13NotifyBatchResponse\x12.\n" +
@@ -1700,10 +1717,11 @@ const file_notify_v1_notify_proto_rawDesc = "" +
 	"\fPayloadEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\b\n" +
-	"\x06source\"O\n" +
+	"\x06source\"z\n" +
 	"\x10BroadcastReceipt\x12!\n" +
 	"\fbroadcast_id\x18\x01 \x01(\tR\vbroadcastId\x12\x18\n" +
-	"\aapplied\x18\x02 \x01(\bR\aapplied\"\x8b\x01\n" +
+	"\aapplied\x18\x02 \x01(\bR\aapplied\x12)\n" +
+	"\x10content_mismatch\x18\x03 \x01(\bR\x0fcontentMismatch\"\x8b\x01\n" +
 	"\x0fNotificationRef\x12)\n" +
 	"\x06tenant\x18\x01 \x01(\v2\x11.notify.v1.TenantR\x06tenant\x122\n" +
 	"\trecipient\x18\x02 \x01(\v2\x14.notify.v1.RecipientR\trecipient\x12\x19\n" +

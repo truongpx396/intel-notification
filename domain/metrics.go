@@ -25,6 +25,11 @@ const (
 	// partition.
 	MetricPartitionUnscoped = "notify.partition.unscoped"
 
+	// MetricIdemMismatch counts a replay whose content differs from what its key was
+	// accepted for: a producer is reusing a key, and what it sent will not be
+	// delivered (D68). Label: topic.
+	MetricIdemMismatch = "notify.idempotency.mismatch"
+
 	// MetricDBOldestXminAge is a gauge: the age in seconds of the oldest transaction
 	// in the queue's database that pins vacuum (NR-037, D38). Zero when there is none.
 	MetricDBOldestXminAge = "notify.db.oldest_xmin_age"
@@ -64,6 +69,7 @@ const OutcomeRetry = "retry"
 // The labels those counters carry.
 const (
 	LabelChannel    = "channel"
+	LabelTopic      = "topic"
 	LabelReason     = "reason"
 	LabelTable      = "table"
 	LabelMonth      = "month"
