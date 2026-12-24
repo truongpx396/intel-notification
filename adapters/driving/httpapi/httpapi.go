@@ -44,6 +44,8 @@ type OperatorFunc func(*http.Request) (domain.Realm, error)
 type Check struct {
 	Name string
 	Run  func(context.Context) error
+	// Degrades is a stub.
+	Degrades bool
 }
 
 // Deps is what the surface is built from. Inbox and Identify are required; every route whose

@@ -46,6 +46,10 @@ const (
 	// preflight of the worker that holds its lease. Label: shard.
 	MetricQueueDepth = "notify.queue.depth"
 
+	// MetricDependencyUp is a gauge: 1 while a dependency the service can serve without answers its
+	// readiness probe, and 0 while it does not. Label: dependency.
+	MetricDependencyUp = "notify.dependency.up"
+
 	// The surfaces' request counts and latencies. Labels: route or method, and code.
 	MetricHTTPRequests = "notify.http.requests"
 	MetricHTTPDuration = "notify.http.duration"
@@ -59,14 +63,15 @@ const OutcomeRetry = "retry"
 
 // The labels those counters carry.
 const (
-	LabelChannel   = "channel"
-	LabelReason    = "reason"
-	LabelTable     = "table"
-	LabelMonth     = "month"
-	LabelPartition = "partition"
-	LabelOutcome   = "outcome"
-	LabelShard     = "shard"
-	LabelRoute     = "route"
-	LabelMethod    = "method"
-	LabelCode      = "code"
+	LabelChannel    = "channel"
+	LabelReason     = "reason"
+	LabelTable      = "table"
+	LabelMonth      = "month"
+	LabelPartition  = "partition"
+	LabelOutcome    = "outcome"
+	LabelShard      = "shard"
+	LabelDependency = "dependency"
+	LabelRoute      = "route"
+	LabelMethod     = "method"
+	LabelCode       = "code"
 )

@@ -137,6 +137,8 @@ type serviceOpts struct {
 	previousWebhookSecret string
 	// logTo takes the service's log; nil: it is discarded.
 	logTo io.Writer
+	// redisVia turns Redis' address into the one the service is given, to stand something in between.
+	redisVia func(addr string) string
 }
 
 func startServiceWith(t *testing.T, o serviceOpts) *world {
@@ -165,6 +167,10 @@ VALUES ('local', 'email', 'resend', 0, $1::jsonb, $2)`,
 		}
 	}
 	redisOpt := redistest.New(t).Client.Options()
+	redisAddr := redisOpt.Addr
+	if o.redisVia != nil {
+		redisAddr = o.redisVia(redisAddr)
+	}
 	bindings, jwksSetting, operatorTokens := "local-producer=local", "local="+jwks.URL, write("operator", "operator-secret")
 	if secondRealm {
 		bindings, jwksSetting = "local-producer=local,other-producer=other", "local="+jwks.URL+",other="+jwks.URL
@@ -184,7 +190,7 @@ VALUES ('local', 'email', 'resend', 0, $1::jsonb, $2)`,
 		return map[string]string{
 			"NOTIFY_RESEND_WEBHOOK_SECRETS": strings.Join(webhookSecrets, ","),
 			"NOTIFY_PG_DSN":                 dsnOf(w.db.Owner),
-			"NOTIFY_REDIS_URL":              fmt.Sprintf("redis://%s/%d", redisOpt.Addr, redisOpt.DB),
+			"NOTIFY_REDIS_URL":              fmt.Sprintf("redis://%s/%d", redisAddr, redisOpt.DB),
 			"NOTIFY_REALM_BINDINGS":         bindings,
 			"NOTIFY_RECIPIENT_JWKS":         jwksSetting,
 			"NOTIFY_ALLOW_INSECURE_HTTP":    "true",
@@ -1129,4 +1135,81 @@ func (s *syncLog) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.b.String()
+}
+
+// cutter is a TCP forwarder that can be cut, standing for a dependency that stops answering.
+type cutter struct {
+	ln    net.Listener
+	mu    sync.Mutex
+	conns []net.Conn
+	cut   bool
+}
+
+func newCutter(t *testing.T) (via func(string) string, cut func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &cutter{ln: ln}
+	t.Cleanup(c.cutAll)
+	return func(target string) string {
+		go func() {
+			for {
+				in, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				out, err := net.Dial("tcp", target)
+				if err != nil || !c.hold(in, out) {
+					_ = in.Close()
+					continue
+				}
+				go func() { _, _ = io.Copy(out, in); _ = out.Close() }()
+				go func() { _, _ = io.Copy(in, out); _ = in.Close() }()
+			}
+		}()
+		return ln.Addr().String()
+	}, c.cutAll
+}
+
+func (c *cutter) hold(conns ...net.Conn) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.conns = append(c.conns, conns...)
+	return !c.cut
+}
+
+func (c *cutter) cutAll() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cut = true
+	_ = c.ln.Close()
+	for _, conn := range c.conns {
+		_ = conn.Close()
+	}
+}
+
+// R-10. Losing Redis costs speed and not correctness, so it does not take the replica out of service:
+// /readyz stays 200 and says Redis is degraded, and the inbox still answers.
+func TestTheServiceStaysReadyWithoutRedis(t *testing.T) {
+	t.Parallel()
+	via, cut := newCutter(t)
+	w := startServiceWith(t, serviceOpts{redisVia: via})
+	ready := func() (int, string) {
+		r, err := http.Get("http://" + w.svc.HTTPAddr() + "/readyz")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Body.Close()
+		b, _ := io.ReadAll(r.Body)
+		return r.StatusCode, string(b)
+	}
+	if code, body := ready(); code != 200 || strings.Contains(body, "degraded") {
+		t.Fatalf("readyz = %d %s, want 200 with nothing degraded", code, body)
+	}
+	cut()
+	if code, body := ready(); code != 200 || !strings.Contains(body, `"degraded":["redis"]`) {
+		t.Fatalf("readyz with Redis gone = %d %s, want 200 naming redis as degraded", code, body)
+	}
 }

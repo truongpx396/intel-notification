@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1370,5 +1371,77 @@ func TestAnAddressFaultIsReportedAndShownAsOne(t *testing.T) {
 	rec := f.do("PUT", "/admin/recipients/addresses", "operator-secret", `{"tenant":{"kind":"workspace","id":"w1"},"recipient":{"kind":"user","id":"u1"},"channel":"email","addresses":[]}`)
 	if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "relation") || len(f.reported()) != 1 {
 		t.Fatalf("status %d %s with %d reports, want a 500 that says nothing of the fault, and the fault reported", rec.Code, rec.Body, len(f.reported()))
+	}
+}
+
+// R-10. A dependency the service can serve without does not take it out of the load balancer when it is
+// down: a fast path never holds correctness (constitution VII). It is named, reported once and measured.
+func TestReadyzStaysReadyWithoutADependencyItCanServeWithout(t *testing.T) {
+	t.Parallel()
+	var redisDown, pgDown atomic.Bool
+	redisDown.Store(true)
+	m := notifytest.NewMetrics()
+	var reports faults
+	h, err := httpapi.New(httpapi.Deps{
+		Inbox:    &inboxFake{},
+		Identify: func(*http.Request) (domain.Identity, error) { return domain.Identity{}, errors.New("no") },
+		Ready: []httpapi.Check{
+			{Name: "postgres", Run: func(context.Context) error {
+				if pgDown.Load() {
+					return errors.New("down")
+				}
+				return nil
+			}},
+			{Name: "redis", Degrades: true, Run: func(ctx context.Context) error {
+				// A dependency that hangs must not hold the probe: an orchestrator times it out in seconds.
+				if d, ok := ctx.Deadline(); !ok || time.Until(d) > time.Second {
+					return errors.New("given too long")
+				}
+				if redisDown.Load() {
+					return errors.New("dial tcp 10.0.0.9:6379: connection refused")
+				}
+				return nil
+			}},
+		},
+	}, httpapi.WithMetrics(m), httpapi.WithErrorHandler(reports.add))
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := func() (int, string) {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", "/readyz", nil))
+		return rec.Code, rec.Body.String()
+	}
+	up := func(want float64) {
+		t.Helper()
+		if got, ok := m.GaugeWith(domain.MetricDependencyUp, map[string]string{domain.LabelDependency: "redis"}); !ok || got != want {
+			t.Errorf("gauge %s{dependency=redis} = %v, %v, want %v", domain.MetricDependencyUp, got, ok, want)
+		}
+	}
+	for range 2 {
+		code, body := probe()
+		if code != 200 || !strings.Contains(body, `"degraded":["redis"]`) || strings.Contains(body, "10.0.0.9") {
+			t.Fatalf("/readyz with redis down = %d %s, want 200 naming it as degraded and nothing of the fault", code, body)
+		}
+	}
+	up(0)
+	if got := reports.all(); len(got) != 1 || !strings.Contains(got[0].Error(), "redis") {
+		t.Errorf("reported %v, want redis once, not once a probe", got)
+	}
+
+	redisDown.Store(false)
+	if code, body := probe(); code != 200 || strings.Contains(body, "degraded") {
+		t.Errorf("/readyz with redis back = %d %s, want 200 with nothing degraded", code, body)
+	}
+	up(1)
+	redisDown.Store(true)
+	probe()
+	if got := reports.all(); len(got) != 2 {
+		t.Errorf("reported %d times after a second outage, want 2", len(got))
+	}
+
+	pgDown.Store(true)
+	if code, body := probe(); code != http.StatusServiceUnavailable || !strings.Contains(body, "postgres") {
+		t.Errorf("/readyz with postgres down = %d %s, want 503 naming it", code, body)
 	}
 }
