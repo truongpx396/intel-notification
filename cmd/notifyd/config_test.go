@@ -130,6 +130,21 @@ func TestEngineProblemsAreNamedByTheEnginesOwnRules(t *testing.T) {
 	}
 }
 
+// R-05: a refresh interval that is not positive would panic the ticker at start-up, so it is refused here.
+func TestAProviderRefreshThatIsNotPositiveIsRefused(t *testing.T) {
+	t.Parallel()
+	for name, v := range map[string]string{"zero": "0s", "negative": "-1m"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			kv := good()
+			kv["NOTIFY_PROVIDER_REFRESH"] = v
+			if _, err := LoadConfig(env(kv)); err == nil || !strings.Contains(err.Error(), "NOTIFY_PROVIDER_REFRESH") {
+				t.Fatalf("%s: err = %v, want NOTIFY_PROVIDER_REFRESH refused", v, err)
+			}
+		})
+	}
+}
+
 func TestTheKeyCacheIsConfigurable(t *testing.T) {
 	t.Parallel()
 	c, err := LoadConfig(env(good()))
