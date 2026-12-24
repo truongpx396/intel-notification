@@ -255,13 +255,38 @@ type DB struct {
 // New clones the template into a database for tb alone and drops it when tb ends.
 func New(tb testing.TB) *DB {
 	tb.Helper()
+	return newDB(tb, func(ctx context.Context, name string) error { return shared.clone(ctx, name) })
+}
+
+// NewBare is a database with no schema in it, which the owner role may create one in: what the migration
+// runner is run against. It is dropped when tb ends.
+func NewBare(tb testing.TB) *DB {
+	tb.Helper()
+	return newDB(tb, func(ctx context.Context, name string) error {
+		if _, err := shared.admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize()); err != nil {
+			return err
+		}
+		cfg := shared.super.ConnConfig.Copy()
+		cfg.Database = name
+		conn, err := pgx.ConnectConfig(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = conn.Close(ctx) }()
+		_, err = conn.Exec(ctx, "GRANT USAGE, CREATE ON SCHEMA public TO "+ownerRole)
+		return err
+	})
+}
+
+func newDB(tb testing.TB, create func(ctx context.Context, name string) error) *DB {
+	tb.Helper()
 	if shared == nil {
 		tb.Fatal("pgtest: call pgtest.Main from TestMain")
 	}
 	ctx := tb.Context()
 	name := fmt.Sprintf("t_%d", shared.seq.Add(1))
-	if err := shared.clone(ctx, name); err != nil {
-		tb.Fatalf("pgtest: clone template: %v", err)
+	if err := create(ctx, name); err != nil {
+		tb.Fatalf("pgtest: create the database: %v", err)
 	}
 	owner, err := shared.pool(ctx, name, true)
 	if err != nil {
