@@ -681,9 +681,11 @@ func TestListenNotifyWakesAnIdleDispatcherWhenOn(t *testing.T) {
 // fails to start, or that ends, leaves the dispatcher polling, and the handler hears.
 func TestAListenerThatFailsOrEndsLeavesTheDispatcherPolling(t *testing.T) {
 	t.Parallel()
-	cases := map[string]func(*listenSource){
-		"cannot start": func(l *listenSource) { l.err = errors.New("LISTEN refused") },
-		"ends":         func(l *listenSource) { close(l.ch) },
+	cases := map[string]func() ports.WakeSource{
+		"cannot start": func() ports.WakeSource { return &listenSource{err: errors.New("LISTEN refused")} },
+		"ends and cannot start again": func() ports.WakeSource {
+			return &onceSource{}
+		},
 	}
 	for name, setup := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -691,9 +693,7 @@ func TestAListenerThatFailsOrEndsLeavesTheDispatcherPolling(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newLoopFx(t)
 				f.cfg.ListenNotify = true
-				src := &listenSource{ch: make(chan struct{}, 1)}
-				setup(src)
-				f.deps.Listener = src
+				f.deps.Listener = setup()
 				stop := run(t, f.build())
 				time.Sleep(2 * time.Second)
 				_ = stop()
@@ -709,6 +709,18 @@ func TestAListenerThatFailsOrEndsLeavesTheDispatcherPolling(t *testing.T) {
 			})
 		})
 	}
+}
+
+// onceSource opens one session, which has already ended, and refuses every one after it.
+type onceSource struct{ opened atomic.Bool }
+
+func (s *onceSource) Listen(context.Context) (<-chan struct{}, error) {
+	if s.opened.Swap(true) {
+		return nil, errors.New("LISTEN refused")
+	}
+	ch := make(chan struct{})
+	close(ch)
+	return ch, nil
 }
 
 // R-02: each delivery the dispatcher ends is counted by its channel and outcome, and
