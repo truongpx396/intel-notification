@@ -21,6 +21,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
 	notify "github.com/truongpx396/intel-notification"
 	"github.com/truongpx396/intel-notification/adapters/driven/channel/email"
@@ -52,6 +54,7 @@ type Service struct {
 	httpSrv *http.Server
 	httpLn  net.Listener
 	grpcSrv *grpc.Server
+	health  *health.Server
 	grpcLn  net.Listener
 	// metricsSrv serves /metrics apart from the surfaces, so what a scraper reads is never reachable
 	// where a recipient is.
@@ -491,10 +494,15 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, channels ports
 	}
 	unary, streamIc := auth.RealmInterceptors(cfg.Bindings, principal,
 		auth.WithDenied(func(p string) { log.Warn("a producer with no realm binding was refused", "principal", p) }),
+		// A balancer's health check is no producer's call and reads no realm.
+		auth.WithPublicServices(healthpb.Health_ServiceDesc.ServiceName),
 		auth.WithFault(func(err error) { log.Info("a producer's credentials were refused", "reason", err.Error()) }))
-	// Counting is outermost, so a call the realm interceptor refuses is counted too.
+	// Counting is outermost, so a call the realm interceptor refuses is counted too. Recovery is next, so a
+	// panic in anything below it, the realm interceptor included, is an Internal that is counted.
 	countUnary, countStream := grpcserver.MetricsInterceptors(metrics)
-	serverOpts := []grpc.ServerOption{grpc.ChainUnaryInterceptor(countUnary, unary), grpc.ChainStreamInterceptor(countStream, streamIc)}
+	recoverUnary, recoverStream := grpcserver.RecoveryInterceptors(fault("grpc"))
+	serverOpts := append(grpcserver.Limits(),
+		grpc.ChainUnaryInterceptor(countUnary, recoverUnary, unary), grpc.ChainStreamInterceptor(countStream, recoverStream, streamIc))
 	if creds, err := s.grpcCredentials(); err != nil {
 		return err
 	} else if creds != nil {
@@ -503,6 +511,8 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, channels ports
 	s.grpcSrv = grpc.NewServer(serverOpts...)
 	grpcserver.NewRouted(route, grpcserver.WithErrorHandler(fault("grpc producer"))).Register(s.grpcSrv)
 	grpcserver.NewCatalog(catalogPort, adminPort, auth.RealmOf, grpcserver.WithCatalogErrorHandler(fault("grpc catalog"))).Register(s.grpcSrv)
+	s.health = health.NewServer() // SERVING until the shutdown turns it
+	healthpb.RegisterHealthServer(s.grpcSrv, s.health)
 	s.grpcLn, err = net.Listen("tcp", cfg.GRPCAddr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", cfg.GRPCAddr, err)
@@ -613,6 +623,9 @@ func (s *Service) stop(ctx context.Context, loops *sync.WaitGroup) {
 	surfaces, cancelSurfaces := context.WithTimeout(all, surfaceGrace)
 	defer cancelSurfaces()
 	var stopping sync.WaitGroup
+	if s.health != nil {
+		s.health.Shutdown() // a balancer stops sending before the connections are refused
+	}
 	if s.httpSrv != nil {
 		stopping.Go(func() {
 			if err := s.httpSrv.Shutdown(surfaces); err != nil {

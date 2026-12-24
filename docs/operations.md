@@ -93,6 +93,15 @@ is `notify_dlq_dead_count_total`; `notify.outbox.depth` is `notify_queue_depth`)
 `notify.digest.overdue`, `notify.quota.exhausted`, `notify.outbox.oldest_age` and `notify.outbox.dead_tuples`, are
 queries an operator's own exporter runs against PostgreSQL: the engine does not count them.
 
+## gRPC
+
+The listener serves `grpc.health.v1` with no credential: `SERVING`, and `NOT_SERVING` from the start of a shutdown,
+so a load balancer drains the replica before its connections are refused. A health `Watch` a client leaves open holds
+the graceful stop to its fifteen seconds. A connection is bounded to 512 concurrent streams, pinged after a minute of
+quiet, told to reconnect after thirty minutes (so replicas behind one name share long-lived clients), and ended for
+pinging more often than every thirty seconds. A handler's panic is logged with its stack and answered `INTERNAL`.
+Reflection is off.
+
 ## Alarms worth having
 
 | Alarm | Threshold | Why it matters |

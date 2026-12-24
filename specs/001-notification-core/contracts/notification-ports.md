@@ -1265,6 +1265,12 @@ product, needs to send from the same channels and templates. The producer-side c
 
 ## Service surface: gRPC (contract-locked)
 
+The listener also serves `grpc.health.v1`, which takes no producer credential and no realm (a balancer is no
+producer) and turns `NOT_SERVING` as a stop begins, so a balancer stops sending before connections are refused.
+A handler that panics is `INTERNAL` to its caller, told nothing of the panic, and the process serves on: grpc-go
+recovers none, and one request would end the dispatcher with it. A connection is bounded to 512 streams. Server
+reflection is not served.
+
 ```proto
 syntax = "proto3";
 package notify.v1;
