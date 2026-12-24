@@ -81,8 +81,10 @@ func WithPreferencesURL(url string) Option { return func(s *server) { s.prefsURL
 // (domain.MetricHTTPRequests, domain.MetricHTTPDuration).
 func WithMetrics(m ports.Metrics) Option { return func(s *server) { s.metrics = m } }
 
-// WithAccessLog is a stub.
-func WithAccessLog(*slog.Logger) Option { return func(*server) {} }
+// WithAccessLog writes one line per request to log: its id, method, route pattern, status, duration and
+// the realm it acted in. Never its path or query, which hold ids and, on the stream, a token. A health
+// probe is logged at debug.
+func WithAccessLog(log *slog.Logger) Option { return func(s *server) { s.accessLog = log } }
 
 // WithStreamsUntil ends every live stream once ctx ends, so a server shutting down is not held open by them;
 // a client reconnects, to another replica. Nothing else is cancelled: ordinary requests finish.
@@ -97,6 +99,7 @@ type server struct {
 	onError   func(error)
 	prefsURL  string
 	heartbeat time.Duration
+	accessLog *slog.Logger    // nil: nothing is logged
 	metrics   ports.Metrics   // nil: nothing is counted
 	streams   <-chan struct{} // closed when live streams are to end; nil: never
 }
@@ -188,6 +191,7 @@ func (s *server) identify(w http.ResponseWriter, r *http.Request) (domain.Identi
 		unauthorized(w)
 		return domain.Identity{}, false
 	}
+	noteRealm(r.Context(), id.Realm)
 	return id, true
 }
 
@@ -198,6 +202,7 @@ func (s *server) operator(h func(http.ResponseWriter, *http.Request, domain.Real
 			unauthorized(w)
 			return
 		}
+		noteRealm(r.Context(), realm)
 		// The realm travels with the call, as a gRPC call's does, so a service of several realms routes to
 		// the engine of the realm this credential administers and to no other.
 		h(w, r.WithContext(auth.WithRealm(r.Context(), realm)), realm)
@@ -269,10 +274,10 @@ func (s *server) fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "this dead letter holds no delivery to replay: the producer must resend it")
 	case isRefusal(err):
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
-	case errors.Is(err, context.Canceled):
-		w.WriteHeader(http.StatusServiceUnavailable) // the caller is gone; nobody reads this
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		w.WriteHeader(http.StatusServiceUnavailable) // the caller is gone or out of time; nobody reads this
 	default:
-		s.onError(err)
+		s.onError(fmt.Errorf("request %s: %w", w.Header().Get(requestIDHeader), err))
 		writeError(w, http.StatusInternalServerError, "internal error")
 	}
 }

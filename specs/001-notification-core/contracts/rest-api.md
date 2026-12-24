@@ -101,6 +101,12 @@ token's, and a body that names one is refused.
 | Invalid or expired unsubscribe token | `410` | A page explaining the link expired, with a route to preferences |
 | A query parameter or body that is not what the route takes: a `limit` that is not a number, an unknown `state`, a locale that is not a language tag, a malformed cursor, an unknown body field such as a `recipient`, a missing `enabled` | `400` | Says what is wrong. A body that names a recipient, a tenant or a realm is refused, never read as the session's |
 | Unverified webhook signature | `401` | Empty body; the payload is not parsed |
+| A fault of the engine's, or a panic in a handler | `500` | `{"error":"internal error"}`: never what failed |
+| The request's deadline passed, or its caller left | `503` | Empty. Not reported as a fault |
+
+Every response carries `X-Request-Id`: the caller's, when it is 1 to 128 of `A-Z a-z 0-9 . _ : -`, otherwise a new
+one. The access log names each request by that id, its method, route pattern, status, duration and realm, and never
+by its path or query: a path holds ids and the stream's query holds a token.
 
 ## Observable assertions
 

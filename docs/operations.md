@@ -103,6 +103,13 @@ is `notify_dlq_dead_count_total`; `notify.outbox.depth` is `notify_queue_depth`)
 `notify.digest.overdue`, `notify.quota.exhausted`, `notify.outbox.oldest_age` and `notify.outbox.dead_tuples`, are
 queries an operator's own exporter runs against PostgreSQL: the engine does not count them.
 
+## Logs
+
+The service logs JSON to standard output. Each REST request is one `http request` line with `request_id`, `method`,
+`route` (the pattern, never the path or query), `status`, `duration_ms` and `realm`; health probes are logged at
+debug. Every answer carries `X-Request-Id`, the caller's own when it sent a usable one, so a support request can be
+found in the log. A handler's panic is logged with its stack and the request id, and answered as a JSON 500.
+
 ## gRPC
 
 The listener serves `grpc.health.v1` with no credential: `SERVING`, and `NOT_SERVING` from the start of a shutdown,

@@ -1834,6 +1834,14 @@ by restoring the stub (`retire-stub`), because the tests were written while Dock
 | 2026-12-24 | R-17 | A schema with no record is not applied over | the hand-built check is skipped | Killed by `TestASchemaWithNoRecordIsNotAppliedOver` | `migrate_integration_test.go:175: … function "notify_apply_recipient_scope" already exists …, want ErrUnrecorded` |
 | 2026-12-24 | R-17 | The service checks the schema as it starts | the check's error is ignored | Killed by `TestTheServiceRefusesASchemaThatIsNotItsOwn` | `service_integration_test.go:1056: Build = <nil>, want … behind this build` |
 | 2026-12-24 | R-17 | `NOTIFY_ALLOW_NEWER_SCHEMA` allows only a newer database | it allows any fault | Killed by `TestTheServiceRefusesASchemaThatIsNotItsOwn` | `service_integration_test.go:1056: Build = <nil>, want … behind this build` |
+| 2026-12-24 | R-08 | Every request is answered with its id | the id is set on another header | Killed by `TestEveryRequestHasAnIDItIsAnsweredWith` | `middleware_test.go:105: ids "" and "", want two new ones` |
+| 2026-12-24 | R-08 | An id that is not usable is replaced | any non-empty id is echoed | Killed by `TestEveryRequestHasAnIDItIsAnsweredWith` | `middleware_test.go:112: id "aaa…" was answered with "aaa…", want a new one` |
+| 2026-12-24 | R-08 | A panic is a JSON 500 and a report | the handler is not recovered | Killed by `TestAPanicInAHandlerIsAJSONErrorAndAReport` | `Get …: EOF` with net/http's own text trace |
+| 2026-12-24 | R-08 | The access log never holds the query | the route is the request URL | Killed by `TestTheAccessLogNamesTheRouteAndNeverTheQuery` | `middleware_test.go:160: the log holds what the request said: … token=hunter2` |
+| 2026-12-24 | R-08 | A health probe is logged below info | logged at info | Killed by `TestTheAccessLogNamesTheRouteAndNeverTheQuery` | `middleware_test.go:171: 4 lines at info, want 3` |
+| 2026-12-24 | R-08 | The line says the realm | the identified realm is not noted | Killed by `TestTheAccessLogNamesTheRouteAndNeverTheQuery` | `middleware_test.go:176: realm = <nil>, want aisat` |
+| 2026-12-24 | R-08 | A passed deadline is not reported as a fault | only a cancel is | Killed by `TestADeadlineThatPassedIsNotReportedAsAFault` | `middleware_test.go:197: status = 500, want 503` |
+| 2026-12-24 | R-08 | The service writes the access log | the surface is given no logger | Killed by `TestTheServiceLogsItsRequests` | `service_integration_test.go:1110: no access line yet` |
 
 **Stage 11 (T048–T052), how the rows above were made.** Each row was run: the change was made to the committed file, the
 named suite run, the failure read, and the file restored. A row marked **SURVIVED** is a gap that was found and closed (and has a

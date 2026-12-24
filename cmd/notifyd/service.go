@@ -265,7 +265,8 @@ func (s *Service) serveMetrics(handler http.Handler) error {
 	s.closers = append(s.closers, func() { _ = ln.Close() })
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", handler)
-	s.metricsSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
+	s.metricsSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
+		ErrorLog: slog.NewLogLogger(s.log.Handler(), slog.LevelError)}
 	return nil
 }
 
@@ -489,7 +490,8 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, channels ports
 	httpDeps.Webhooks = webhooks
 	streams, endStreams := context.WithCancel(context.WithoutCancel(ctx))
 	s.closers = append(s.closers, endStreams)
-	handler, err := httpapi.New(httpDeps, httpapi.WithErrorHandler(fault("http")), httpapi.WithMetrics(metrics), httpapi.WithStreamsUntil(streams))
+	handler, err := httpapi.New(httpDeps, httpapi.WithErrorHandler(fault("http")), httpapi.WithMetrics(metrics), httpapi.WithStreamsUntil(streams),
+		httpapi.WithAccessLog(log))
 	if err != nil {
 		return fmt.Errorf("build the REST surface: %w", err)
 	}
@@ -498,7 +500,8 @@ func (s *Service) surfaces(ctx context.Context, pg *postgres.All, channels ports
 		return fmt.Errorf("listen on %s: %w", cfg.HTTPAddr, err)
 	}
 	s.closers = append(s.closers, func() { _ = s.httpLn.Close() })
-	s.httpSrv = &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
+	s.httpSrv = &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
+		ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelError)}
 	// A live stream never goes idle, so a shutdown ends them as it starts.
 	s.httpSrv.RegisterOnShutdown(endStreams)
 
