@@ -705,7 +705,12 @@ func (s *Service) Run(ctx context.Context) error {
 		})
 	}
 	if s.grpcSrv != nil {
-		serving.Go(func() { fail("grpc", s.grpcSrv.Serve(s.grpcLn)) })
+		serving.Go(func() {
+			// A stop can come before Serve has begun, and is as clean a stop as it is for HTTP.
+			if err := s.grpcSrv.Serve(s.grpcLn); !errors.Is(err, grpc.ErrServerStopped) {
+				fail("grpc", err)
+			}
+		})
 	}
 	if s.metricsSrv != nil {
 		serving.Go(func() {

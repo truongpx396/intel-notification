@@ -1999,6 +1999,7 @@ by restoring the stub (`retire-stub`), because the tests were written while Dock
 | 2026-12-24 | R-32 | the first log line names the version | `cmd/notifyd/main.go`: the version is left out of it | Killed by `TestTheStartupLogNamesTheVersion` | `version_test.go:68: the first log line {…} has no "version":"(devel)"` |
 | 2026-12-24 | R-32 | the build is scraped | `cmd/notifyd/service.go`: the gauge is set to 0 | Killed by `TestTheServiceSaysWhichBuildItIsInMetrics` | `service_integration_test.go:1432: /metrics = 200 with no "notify_build_info{…} 1"` |
 | 2026-12-24 | R-32 | a level that is not one is refused | `cmd/notifyd/config.go`: it is not reported | Killed by `TestTheLogLevelIsConfigurable` | `config_test.go:371: err = <nil>, want NOTIFY_LOG_LEVEL refused` |
+| 2026-12-24 | R-03 | A stop that comes before a listener has begun to serve is a clean stop | gRPC's `Serve` compares its error with `http.ErrServerClosed`, not `grpc.ErrServerStopped` | Killed by `TestAStopThatArrivesBeforeTheListenersServeIsClean` | `Run = grpc: grpc: the server has been stopped, want a clean stop` |
 
 **Stage 11 (T048–T052), how the rows above were made.** Each row was run: the change was made to the committed file, the
 named suite run, the failure read, and the file restored. A row marked **SURVIVED** is a gap that was found and closed (and has a
